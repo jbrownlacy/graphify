@@ -876,6 +876,334 @@ def to_obsidian(
     return node_notes_written + community_notes_written
 
 
+def to_partitioned_obsidian(
+    scope_slug: str,
+    domain_slug: str,
+    G: nx.Graph,
+    communities: dict[int, list[str]],
+    vault_root: str | Path,
+    community_labels: dict[int, str] | None = None,
+    cohesion: dict[int, float] | None = None,
+) -> int:
+    """Export one scope's graph to Obsidian vault with hierarchical structure.
+
+    Writes notes for this scope under vault/<domain>/<scope>/, mirroring the wiki
+    hierarchy. Wikilinks use relative paths to resolve correctly within the vault.
+
+    Args:
+        scope_slug: Filesystem-safe scope identifier
+        domain_slug: Filesystem-safe domain identifier
+        G: This scope's graph
+        communities: Community assignments for this scope {cid: [node_ids]}
+        vault_root: Root vault directory (e.g., graphify-out/obsidian/)
+        community_labels: Optional labels for communities
+        cohesion: Optional cohesion scores per community
+
+    Returns:
+        Number of notes written for this scope (node notes + community notes)
+
+    Directory structure created:
+        vault/<domain>/<scope>/<node>.md                — one per node
+        vault/<domain>/<scope>/_COMMUNITY_<name>.md     — one per community
+        vault/<domain>/<scope>/.graphify_obsidian_manifest.json — owned files manifest
+    """
+    vault_root = Path(vault_root)
+    scope_dir = vault_root / domain_slug / scope_slug
+    scope_dir.mkdir(parents=True, exist_ok=True)
+
+    # Per-scope manifest: track files owned by this scope only
+    _manifest_path = scope_dir / ".graphify_obsidian_manifest.json"
+    try:
+        _owned: set[str] = set(json.loads(_manifest_path.read_text(encoding="utf-8")).get("files", []))
+    except (OSError, ValueError):
+        _owned = set()
+    _written: list[str] = []
+    _skipped: list[str] = []
+
+    def _owned_write(rel_name: str, content: str) -> bool:
+        """Write a graphify-owned file under this scope directory.
+        Returns True if written."""
+        target = scope_dir / rel_name
+        if target.exists() and rel_name not in _owned:
+            _skipped.append(rel_name)
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")  # nosec
+        _written.append(rel_name)
+        return True
+
+    node_community = _node_community_map(communities)
+
+    # Cap stems against this scope's vault path
+    _stem_limit = stem_filename_budget(scope_dir, reserve=_DEDUP_SUFFIX_RESERVE)
+
+    # Map node_id → safe filename
+    node_filename = _dedup_node_filenames(
+        G, lambda label: _obsidian_safe_stem(label, _stem_limit)
+    )
+
+    # Helper: compute dominant confidence for a node
+    def _dominant_confidence(node_id: str) -> str:
+        confs = []
+        for u, v, edata in G.edges(node_id, data=True):
+            confs.append(edata.get("confidence", "EXTRACTED"))
+        if not confs:
+            return "EXTRACTED"
+        return Counter(confs).most_common(1)[0][0]
+
+    # Map file_type → graphify tag
+    _FTYPE_TAG = {
+        "code": "graphify/code",
+        "document": "graphify/document",
+        "paper": "graphify/paper",
+        "image": "graphify/image",
+    }
+
+    # Write one .md file per node
+    node_notes_written = 0
+    for node_id, data in G.nodes(data=True):
+        label = data.get("label", node_id)
+        cid = node_community.get(node_id)
+        community_name = (
+            community_labels.get(cid, f"Community {cid}")
+            if community_labels and cid is not None
+            else f"Community {cid}"
+        )
+
+        # Build tags for this node
+        ftype = data.get("file_type", "")
+        ftype_tag = _FTYPE_TAG.get(ftype, f"graphify/{ftype}" if ftype else "graphify/document")
+        dom_conf = _dominant_confidence(node_id)
+        conf_tag = f"graphify/{dom_conf}"
+        comm_tag = f"community/{_obsidian_tag(community_name)}"
+        # Add scope and domain tags for partitioned context
+        scope_tag = f"scope/{_obsidian_tag(scope_slug)}"
+        domain_tag = f"domain/{_obsidian_tag(domain_slug)}"
+        node_tags = [ftype_tag, conf_tag, comm_tag, scope_tag, domain_tag]
+
+        lines: list[str] = []
+
+        # YAML frontmatter
+        lines += [
+            "---",
+            f'source_file: "{_yaml_str(data.get("source_file", ""))}"',
+            f'type: "{_yaml_str(ftype)}"',
+            f'community: "{_yaml_str(community_name)}"',
+            f'scope: "{_yaml_str(scope_slug)}"',
+            f'domain: "{_yaml_str(domain_slug)}"',
+        ]
+        if data.get("source_location"):
+            lines.append(f'location: "{_yaml_str(str(data["source_location"]))}"')
+        lines.append("tags:")
+        for tag in node_tags:
+            lines.append(f"  - {tag}")
+        lines += ["---", "", f"# {label}", ""]
+
+        # Outgoing edges as wikilinks (same directory, no path prefix needed)
+        neighbors = list(G.neighbors(node_id))
+        if neighbors:
+            lines.append("## Connections")
+            for neighbor in sorted(neighbors, key=lambda n: G.nodes[n].get("label", n)):
+                edata = edge_data(G, node_id, neighbor)
+                neighbor_label = node_filename[neighbor]
+                relation = edata.get("relation", "")
+                confidence = edata.get("confidence", "EXTRACTED")
+                lines.append(f"- [[{neighbor_label}]] - `{relation}` [{confidence}]")
+            lines.append("")
+
+        # Inline tags at bottom
+        inline_tags = " ".join(f"#{t}" for t in node_tags)
+        lines.append(inline_tags)
+
+        fname = node_filename[node_id] + ".md"
+        if _owned_write(fname, "\n".join(lines)):
+            node_notes_written += 1
+
+    # Write one _COMMUNITY_name.md overview note per community
+    # Build inter-community edge counts
+    inter_community_edges: dict[int, dict[int, int]] = {}
+    for cid in communities:
+        inter_community_edges[cid] = {}
+    for u, v in G.edges():
+        cu = node_community.get(u)
+        cv = node_community.get(v)
+        if cu is not None and cv is not None and cu != cv:
+            inter_community_edges.setdefault(cu, {})
+            inter_community_edges.setdefault(cv, {})
+            inter_community_edges[cu][cv] = inter_community_edges[cu].get(cv, 0) + 1
+            inter_community_edges[cv][cu] = inter_community_edges[cv].get(cu, 0) + 1
+
+    def _community_reach(node_id: str) -> int:
+        neighbor_cids = {
+            node_community[nb]
+            for nb in G.neighbors(node_id)
+            if nb in node_community and node_community[nb] != node_community.get(node_id)
+        }
+        return len(neighbor_cids)
+
+    def _community_name(cid) -> str:
+        return (
+            community_labels.get(cid, f"Community {cid}")
+            if community_labels and cid is not None
+            else f"Community {cid}"
+        )
+
+    # Dedup community filenames
+    community_filename: dict = {}
+    used_community: set[str] = set()
+    _community_stem_limit = stem_filename_budget(
+        scope_dir, reserve=_DEDUP_SUFFIX_RESERVE + len(_COMMUNITY_PREFIX)
+    )
+    for cid in communities:
+        base = f"{_COMMUNITY_PREFIX}{_obsidian_safe_stem(_community_name(cid), _community_stem_limit)}"
+        candidate = base
+        n = 1
+        while candidate.lower() in used_community:
+            candidate = f"{base}_{n}"
+            n += 1
+        used_community.add(candidate.lower())
+        community_filename[cid] = candidate
+
+    community_notes_written = 0
+    for cid, all_members in communities.items():
+        community_name = _community_name(cid)
+        members = [m for m in all_members if m in G and m in node_filename]
+        n_members = len(members)
+        coh_value = cohesion.get(cid) if cohesion else None
+
+        lines: list[str] = []
+
+        # YAML frontmatter
+        lines.append("---")
+        lines.append("type: community")
+        if coh_value is not None:
+            lines.append(f"cohesion: {coh_value:.2f}")
+        lines.append(f"members: {n_members}")
+        lines.append(f'scope: "{_yaml_str(scope_slug)}"')
+        lines.append(f'domain: "{_yaml_str(domain_slug)}"')
+        lines.append("---")
+        lines.append("")
+        lines.append(f"# {community_name}")
+        lines.append("")
+
+        # Cohesion + member count
+        if coh_value is not None:
+            cohesion_desc = (
+                "tightly connected" if coh_value >= 0.7
+                else "moderately connected" if coh_value >= 0.4
+                else "loosely connected"
+            )
+            lines.append(f"**Cohesion:** {coh_value:.2f} - {cohesion_desc}")
+        lines.append(f"**Members:** {n_members} nodes")
+        lines.append("")
+
+        # Members section
+        lines.append("## Members")
+        for node_id in sorted(members, key=lambda n: G.nodes[n].get("label", n)):
+            data = G.nodes[node_id]
+            node_label = node_filename[node_id]
+            ftype = data.get("file_type", "")
+            source = data.get("source_file", "")
+            entry = f"- [[{node_label}]]"
+            if ftype:
+                entry += f" - {ftype}"
+            if source:
+                entry += f" - {source}"
+            lines.append(entry)
+        lines.append("")
+
+        # Dataview live query
+        comm_tag_name = _obsidian_tag(community_name)
+        lines.append("## Live Query (requires Dataview plugin)")
+        lines.append("")
+        lines.append("```dataview")
+        lines.append(f"TABLE source_file, type FROM #community/{comm_tag_name}")
+        lines.append("SORT file.name ASC")
+        lines.append("```")
+        lines.append("")
+
+        # Connections to other communities
+        cross = inter_community_edges.get(cid, {})
+        if cross:
+            lines.append("## Connections to other communities")
+            for other_cid, edge_count in sorted(cross.items(), key=lambda x: -x[1]):
+                other_fname = community_filename.get(other_cid) or (
+                    f"{_COMMUNITY_PREFIX}"
+                    f"{_obsidian_safe_stem(_community_name(other_cid), _community_stem_limit)}"
+                )
+                lines.append(f"- {edge_count} edge{'s' if edge_count != 1 else ''} to [[{other_fname}]]")
+            lines.append("")
+
+        # Top bridge nodes
+        bridge_nodes = [
+            (node_id, G.degree(node_id), _community_reach(node_id))
+            for node_id in members
+            if _community_reach(node_id) > 0
+        ]
+        bridge_nodes.sort(key=lambda x: (-x[2], -x[1]))
+        top_bridges = bridge_nodes[:5]
+        if top_bridges:
+            lines.append("## Top bridge nodes")
+            for node_id, degree, reach in top_bridges:
+                node_label = node_filename[node_id]
+                lines.append(
+                    f"- [[{node_label}]] - degree {degree}, connects to {reach} "
+                    f"{'community' if reach == 1 else 'communities'}"
+                )
+
+        fname = community_filename[cid] + ".md"
+        if _owned_write(fname, "\n".join(lines)):
+            community_notes_written += 1
+
+    # Per-scope .obsidian/graph.json for community colors
+    # Write to scope directory, not vault root (each scope gets its own config)
+    obsidian_dir = scope_dir / ".obsidian"
+    graph_config = {
+        "colorGroups": [
+            {
+                "query": f"tag:#community/{label.replace(' ', '_')}",
+                "color": {"a": 1, "rgb": int(COMMUNITY_COLORS[cid % len(COMMUNITY_COLORS)].lstrip('#'), 16)}
+            }
+            for cid, label in sorted((community_labels or {}).items())
+        ]
+    }
+    if _owned_write(".obsidian/graph.json", json.dumps(graph_config, indent=2)):
+        pass  # Count already tracked via _owned_write
+
+    # Prune stale notes from this scope
+    stale = _owned - set(_written) - set(_skipped)
+    pruned = 0
+    for rel_name in sorted(stale):
+        target = (scope_dir / rel_name).resolve()
+        if scope_dir.resolve() not in target.parents:
+            continue
+        try:
+            target.unlink(missing_ok=True)
+            pruned += 1
+        except OSError:
+            pass
+    if pruned:
+        print(
+            f"[graphify] pruned {pruned} note(s) for scope '{scope_slug}' (nodes no longer in graph)",
+            file=sys.stderr,
+        )
+
+    # Persist manifest for this scope
+    try:
+        _manifest_path.write_text(json.dumps({"files": sorted(set(_written))}, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    if _skipped:
+        shown = ", ".join(_skipped[:5]) + (f" (+{len(_skipped) - 5} more)" if len(_skipped) > 5 else "")
+        print(
+            f"[graphify] WARNING: skipped {len(_skipped)} pre-existing file(s) in scope '{scope_slug}' "
+            f"to avoid overwriting: {shown}",
+            file=sys.stderr,
+        )
+
+    return node_notes_written + community_notes_written
+
+
 def to_canvas(
     G: nx.Graph,
     communities: dict[int, list[str]],

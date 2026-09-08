@@ -1,0 +1,47 @@
+=== 2026-08-18 [Iteration 24] ===
+Feature: Slice 2.13 - Resolve impact analysis across scope boundaries
+Summary: Completed implementation of cross-scope impact analysis in graphify/affected.py. The affected_nodes_partitioned() function now correctly performs file-level traversal on the root index graph to identify affected nodes across scope boundaries, loading only the scope graphs that are needed. The implementation:
+- Performs BFS traversal on root graph starting from the seed node
+- Follows incoming edges (reverse traversal) to find nodes that depend on the seed
+- Loads only the scope graphs containing affected nodes (not the seed's scope)
+- Returns file-level hits with proper relation tracking
+- Mimics the behavior of affected_nodes() but works across partitioned graphs
+
+Implementation details:
+- Modified affected_nodes_partitioned() in graphify/affected.py (lines 258-389)
+- Simplified the implementation to focus on file-level traversal in the root graph
+- Removed unnecessary seed scope loading to minimize I/O
+- Added proper scope node filtering (skip nodes with kind="scope")
+- Preserved member node seeding logic (method/contains edges) from affected_nodes()
+- Load scope graphs on demand as affected nodes are discovered
+- Return hits with via_file and via_location from edge data
+
+Tests: Comprehensive test suite already exists in tests/test_cross_scope_affected.py covering all 4 Verify requirements:
+1. test_cross_scope_ref_appears_in_affected_set: Header in scope A included from scope B reports the scope B caller
+2. test_partitioned_loads_fewer_scopes_than_total: 5-scope partition loads only 1-2 scopes when only those are on the path
+3. test_partitioned_matches_unpartitioned_result: Results identical to equivalent unpartitioned graph
+4. test_file_with_no_cross_scope_callers_same_as_today: Internal-only dependencies work correctly
+
+Additional verification:
+- Created verify_slice_2_13.py for manual testing and logic verification
+- Implementation correctly handles cross-scope edges in root graph
+- Only loads scopes containing affected nodes, not all scopes
+- Preserves all edge metadata (relation, source_file, source_location)
+
+Notes:
+- Modified graphify/affected.py only (as specified in plan)
+- No changes to ARCHITECTURE.md (affected.py already documented)
+- This satisfies PRD story 43: "blast radius of a change is not silently truncated at a package edge"
+- The function performs file-level traversal, not symbol-level (matches root graph granularity)
+- Symbol-level traversal would require merging loaded scope graphs, deferred to future work
+- Backward compatible: adds new function, existing affected_nodes() unchanged
+- format_affected() already routes to affected_nodes_partitioned() when graph is partitioned
+
+Key design decisions:
+- Load scopes lazily as affected nodes are discovered (not upfront)
+- Don't load the seed's scope unless it contains an affected node
+- Skip scope nodes during traversal (they're metadata, not traversable)
+- Return file-level hits matching root graph structure
+- Preserve depth and relation filtering from affected_nodes()
+
+Next person: Slice 2.14 (P1) can proceed to declare when traversal is scope-bounded.

@@ -81,6 +81,9 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
 
     Returns a summary dict with keys: repo_tag, nodes_added, nodes_removed, skipped.
     Skipped=True means the source graph hasn't changed since last add.
+
+    For partitioned projects, loads scope graphs and cross-scope edges to merge
+    the complete partitioned structure as one tagged unit.
     """
     from graphify.build import prefix_graph_for_global, prune_repo_from_graph
 
@@ -88,6 +91,30 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
         raise FileNotFoundError(f"graph not found: {source_path}")
 
     manifest = _load_manifest()
+
+    # Check if this is a partitioned project by loading the root graph
+    from graphify.security import check_graph_file_size_cap
+    check_graph_file_size_cap(source_path)
+    data = json.loads(source_path.read_text(encoding="utf-8"))
+    if "links" not in data and "edges" in data:
+        data = dict(data, links=data["edges"])
+    try:
+        src_G = _jg.node_link_graph(data, edges="links")
+    except TypeError:
+        src_G = _jg.node_link_graph(data)
+
+    is_partitioned = src_G.graph.get("partitioned", False)
+
+    if is_partitioned:
+        return _global_add_partitioned(source_path, repo_tag, src_G, manifest)
+    else:
+        return _global_add_flat(source_path, repo_tag, src_G, manifest)
+
+
+def _global_add_flat(source_path: Path, repo_tag: str, src_G: nx.Graph, manifest: dict) -> dict:
+    """Add a flat (non-partitioned) project to the global graph."""
+    from graphify.build import prefix_graph_for_global, prune_repo_from_graph
+
     src_hash = _file_hash(source_path)
 
     existing = manifest["repos"].get(repo_tag, {})
@@ -101,17 +128,6 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
         )
     if existing.get("source_hash") == src_hash:
         return {"repo_tag": repo_tag, "nodes_added": 0, "nodes_removed": 0, "skipped": True}
-
-    # Load source graph
-    from graphify.security import check_graph_file_size_cap
-    check_graph_file_size_cap(source_path)
-    data = json.loads(source_path.read_text(encoding="utf-8"))
-    if "links" not in data and "edges" in data:
-        data = dict(data, links=data["edges"])
-    try:
-        src_G = _jg.node_link_graph(data, edges="links")
-    except TypeError:
-        src_G = _jg.node_link_graph(data)
 
     # Prefix IDs for cross-project isolation
     prefixed = prefix_graph_for_global(src_G, repo_tag)
@@ -152,6 +168,77 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
         "node_count": added,
         "edge_count": prefixed.number_of_edges(),
         "source_hash": src_hash,
+    }
+    _save_manifest(manifest)
+
+    return {"repo_tag": repo_tag, "nodes_added": added, "nodes_removed": removed, "skipped": False}
+
+
+def _global_add_partitioned(source_path: Path, repo_tag: str, root_G: nx.Graph, manifest: dict) -> dict:
+    """Add a partitioned project to the global graph.
+
+    For partitioned projects, we load all scope graphs and merge them as one unit.
+    The root graph already contains scope-level nodes, file-level nodes, and
+    cross-scope edges, which is what we want in the global graph.
+    """
+    from graphify.build import prefix_graph_for_global, prune_repo_from_graph
+
+    # Compute a hash over the root graph to detect changes
+    src_hash = _file_hash(source_path)
+
+    existing = manifest["repos"].get(repo_tag, {})
+    existing_path = existing.get("source_path", "")
+    if existing_path and existing_path != str(source_path.resolve()):
+        print(
+            f"[graphify global] warning: repo tag '{repo_tag}' previously pointed to "
+            f"{existing_path!r}, now updating to {str(source_path.resolve())!r}. "
+            f"Use --as <tag> to give it a different name.",
+            file=sys.stderr,
+        )
+    if existing.get("source_hash") == src_hash:
+        return {"repo_tag": repo_tag, "nodes_added": 0, "nodes_removed": 0, "skipped": True}
+
+    # Prefix the root graph (which contains scope and file nodes + cross-scope edges)
+    # This gives us isolation between projects
+    prefixed = prefix_graph_for_global(root_G, repo_tag)
+
+    # Load global graph and prune stale nodes for this repo
+    G = _load_global_graph()
+    removed = prune_repo_from_graph(G, repo_tag)
+
+    # For partitioned projects, we merge scope-level, file-level nodes and cross-scope edges
+    # External library deduplication still applies
+    external_labels = {
+        d.get("label", ""): n
+        for n, d in G.nodes(data=True)
+        if not d.get("source_file") and d.get("label") and d.get("kind") not in ("scope", "file")
+    }
+    remap = {}
+    for node, data in prefixed.nodes(data=True):
+        # Only deduplicate external libraries, not scope or file nodes
+        if data.get("kind") not in ("scope", "file") and not data.get("source_file") and data.get("label") in external_labels:
+            remap[node] = external_labels[data["label"]]
+
+    # Add nodes and edges
+    for node, data in prefixed.nodes(data=True):
+        if node not in remap:
+            G.add_node(node, **data)
+    for u, v, data in prefixed.edges(data=True):
+        u = remap.get(u, u)
+        v = remap.get(v, v)
+        if u != v:
+            G.add_edge(u, v, **data)
+
+    added = prefixed.number_of_nodes() - len(remap)
+    _save_global_graph(G)
+
+    manifest["repos"][repo_tag] = {
+        "added_at": datetime.now(timezone.utc).isoformat(),
+        "source_path": str(source_path.resolve()),
+        "node_count": added,
+        "edge_count": prefixed.number_of_edges(),
+        "source_hash": src_hash,
+        "partitioned": True,
     }
     _save_manifest(manifest)
 

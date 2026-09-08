@@ -4,7 +4,7 @@ How graphify performs as conversational long-term memory and as a
 code-intelligence layer, measured on an open harness with competing systems run
 under identical conditions (same model, same budgets, same grader).
 
-Last updated: 2026-07-05.
+Last updated: 2026-08-23.
 
 ## Summary
 
@@ -22,6 +22,9 @@ Highlights:
 - LongMemEval-S of 76%, tied for best with dense RAG.
 - Zero LLM credits to build the graph, and about 11x cheaper memory ingest than
   supermemory ($1.40 vs $15.67).
+- Partitioned mode builds a 2.07M-node graph over the whole Unreal Engine 5.8.1
+  source tree (93,212 files, 2,296 scopes) in 76 minutes on one desktop, also
+  with zero LLM credits.
 
 ## Results at a glance
 
@@ -32,6 +35,7 @@ Highlights:
 | Memory | LongMemEval-S (50) | QA accuracy | 76% | dense RAG 76%, hybrid 74%, mem0 70% |
 | Cost | LOCOMO ingest | USD | ~$1.40 | supermemory $15.67, mem0 $3.48 |
 | Cost | graph build | LLM credits | $0 | n/a |
+| Scale | UE 5.8.1 (93,212 files) | partitioned build | 2.07M nodes / 3.43M edges in 76 min, $0 | n/a |
 
 ## Harness
 
@@ -161,6 +165,128 @@ The graph grows about 7x in nodes and 17x in edges across the span. As the
 codebase grows, plain lexical retrieval finds less of the answer while graph and
 semantic retrieval scale with it, and the AST extraction itself stays stable.
 
+## Results: whole-project partitioned builds
+
+Partitioned mode (`--partition`) splits a repository into scopes discovered from
+its build manifests, builds each scope independently, and links them through a
+root index. These two runs measure it on real Unreal Engine codebases: the engine
+itself, which is an order of magnitude larger than the ERPNext checkpoints above,
+and a private game project at typical studio scale.
+
+Both runs were AST-only (`--code-only`, no API key), non-interactive, and cost
+zero LLM credits. Machine for both: AMD Ryzen 9 9950X (16 cores, 32 threads),
+125.6 GB RAM, Windows 11 Enterprise. The two runs were executed sequentially, not
+concurrently, so the wall-clock figures are uncontended.
+
+### Unreal Engine 5.8.1
+
+Engine build: `++UE5+Release-5.8`, version 5.8.1, changelist 56057345, promoted
+build, non-licensee. Scanned subtrees: `Engine/Source` and `Engine/Plugins`. The
+engine install itself was treated as read-only; output was written outside the
+install directory via `--out`.
+
+Excluded, and why:
+
+- `Engine/Source/ThirdParty` - vendored upstream libraries, not covered by any
+  `.Build.cs` module, so they produce scopes that describe other people's code.
+- Build and asset outputs: `Binaries/`, `Intermediate/`, `Content/`,
+  `DerivedDataCache/`, `Saved/`.
+- Non-source engine top-level directories: `Engine/Build`, `Engine/Config`,
+  `Engine/Documentation`, `Engine/Extras`, `Engine/Platforms`,
+  `Engine/Programs`, `Engine/Shaders`.
+
+`Engine/Source/Programs` was kept (only the top-level `Engine/Programs` is
+excluded). This is a stated scope reduction, not a silent one: the run covers
+engine and plugin first-party source, not the whole engine install.
+
+| Measure | Value |
+|---|---|
+| Code files found by scan | 93,212 |
+| Files seen by the partitioner | 96,181 |
+| Files not classified into a scope (unmapped) | 7,505 |
+| Domains | 21 |
+| Scopes | 2,296 |
+| Nodes | 2,069,586 |
+| Edges | 3,431,892 |
+| Cross-scope edges | 802,854 |
+| Root index graph | 103,011 nodes / 674,598 edges |
+| Wall-clock, total | 4,541 s (75 min 41 s) |
+| Wall-clock, orchestrator-reported | 3,638 s |
+| Wall-clock, scan and classify | ~904 s |
+| Output | 150,927 files, 7.55 GB |
+| LLM credits | $0 |
+| Exit code | 0, no interactive prompt |
+
+The partitioner sees a slightly wider file set than the code-file scan (96,181 vs
+93,212); both are reported as measured rather than reconciled.
+
+Against the 2026-06-24 ERPNext checkpoint (3,758 files / 22,620 nodes / 48,710
+edges), this run is 24.8x the files, 91.5x the nodes, and 70.5x the edges. The
+"order of magnitude larger" bar is met on all three axes.
+
+#### Size budgets
+
+Six of the spec's artifact budgets are breached at this scale. Reported in full
+rather than glossed:
+
+| Artifact | Budget | Worst observed | Over budget |
+|---|---|---|---|
+| Root index graph (bytes) | 20 MB | 368 MB (385,856,845 B) | 18.4x |
+| Root index visualised nodes | 5,000 | 103,011 | 20.6x |
+| Search index per shard | 8 MB | 125.6 MB (131,727,633 B), single shard | 15.7x |
+| Per-scope graph | 30 MB | 182,443,211 B | 10 of 2,296 scopes over |
+| Graph HTML page | 8 MB | 9,183,946 B | 3 of 2,296 over |
+| `GRAPH_REPORT.md` | 100 KB | 714,102 B | 50 of 2,297 over |
+| Wiki article | 20 KB | 219,764 B | 84 of 137,123 over |
+
+Notes on the breaches:
+
+- The root index adds one node per file, so its node count tracks the corpus
+  directly; at 93K files it cannot fit a 5,000-node visualisation budget without
+  a summarisation step.
+- Search-index sharding is not implemented yet, so the whole index lands in one
+  shard. The 8 MB figure is a per-shard budget, so this breach is an artifact of
+  the missing sharding rather than of index size alone.
+- Of the 10 over-budget per-scope graphs, 2 are directory-cut scopes (8,258 and
+  6,336 files) and 8 are `-subN` slices of oversize engine modules (CoreUObject,
+  Engine, Renderer, Chaos, UnrealEd, Niagara). The oversize-module split fires,
+  but not aggressively enough to hold 30 MB on the largest engine modules.
+- Domain pages held: 21 pages, largest 169,095 B, zero breaches.
+
+### A private UE 5.8 game project
+
+A private UE 5.8 game project (6 plugins, 15 modules), scanned over its game
+source and plugin trees only, not the engine. Reproducible by pinning the project
+to Perforce changelist 769018 and running the same partitioned AST-only command.
+Project identifiers are withheld.
+
+| Measure | Value |
+|---|---|
+| Code files | 1,007 |
+| Files not classified into a scope (unmapped) | 19 |
+| Domains | 5 |
+| Scopes | 17 |
+| Nodes | 13,862 |
+| Edges | 21,968 |
+| Cross-scope edges | 64 |
+| Root index graph | 1,043 nodes / 53 edges |
+| Wall-clock, total | 34.4 s |
+| Wall-clock, orchestrator-reported | 22.2 s |
+| Output | 1,261 files, 47.9 MB |
+| LLM credits | $0 |
+| Exit code | 0, no interactive prompt |
+
+Size budgets: one breach, a single scope wiki `index.md` at 38,417 B against the
+20 KB budget. Everything else held, including the root graph (483,288 B), the
+largest per-scope graph (11,709,407 B against 30 MB), the largest graph HTML page
+(7,107,273 B against 8 MB), the largest `GRAPH_REPORT.md` (99,803 B against
+100 KB), and the search index (1,189,514 B in a single shard).
+
+This project is smaller than the ERPNext checkpoint, so it is not the
+order-of-magnitude datapoint; it is included as a whole-project run at typical
+game-project scale, where a full partitioned build finishes in about half a
+minute.
+
 ## Cost and token economics
 
 - Graph construction costs zero LLM credits. graphify extracts with tree-sitter
@@ -185,3 +311,22 @@ python memory/runner.py --phase 3 --split locomo --n 300 \
 # Code cross-tool (ERPNext)
 python crosstool/run.py --repo erpnext --max-spend <budget>
 ```
+
+The whole-project partitioned runs need no API key and no harness. For the
+Unreal Engine 5.8.1 figures, with `<ENGINE>` the engine directory of a UE 5.8.1
+install and `<OUT>` a writable directory outside it:
+
+```bash
+graphify extract "<ENGINE>" --out "<OUT>" --code-only --partition \
+  --exclude "/Source/ThirdParty/" \
+  --exclude "/Binaries/" --exclude "/Build/" --exclude "/Config/" \
+  --exclude "/Content/" --exclude "/DerivedDataCache/" \
+  --exclude "/Documentation/" --exclude "/Extras/" \
+  --exclude "/Intermediate/" --exclude "/Platforms/" \
+  --exclude "/Programs/" --exclude "/Saved/" --exclude "/Shaders/" \
+  --exclude "Content/" --exclude "Binaries/" \
+  --exclude "Intermediate/" --exclude "DerivedDataCache/" --exclude "Saved/"
+```
+
+`--out DIR` writes to `DIR/graphify-out/` and anchors the AST cache there, so the
+scanned tree stays untouched.

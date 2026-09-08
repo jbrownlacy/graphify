@@ -1,0 +1,1717 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Execution Plan — Scope-Partitioned Whole-Repo Mapping</title>
+<style>
+:root {
+  --bg:#fff; --fg:#1a1a1a; --muted:#5c5c5c; --line:#e2e2e2;
+  --accent:#2f5fd0; --ok:#1a7f4b; --stop:#b3261e; --code-bg:#f4f4f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#15171a; --fg:#e8e8ea; --muted:#a0a4ab; --line:#2c3037;
+          --accent:#8ab0ff; --ok:#5fd39b; --stop:#ff8f85; --code-bg:#1e2126; }
+}
+* { box-sizing:border-box; }
+body { background:var(--bg); color:var(--fg); max-width:62rem; margin:0 auto;
+  padding:2rem 1.25rem 6rem;
+  font:16px/1.6 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+h1 { font-size:1.9rem; margin:0 0 .5rem; }
+h2 { font-size:1.3rem; margin:2.5rem 0 .75rem; padding-bottom:.3rem;
+  border-bottom:1px solid var(--line); }
+h3 { font-size:1.05rem; margin:0 0 .7rem; }
+a { color:var(--accent); }
+code { background:var(--code-bg); padding:.1em .35em; border-radius:3px; font-size:.9em; }
+pre { background:var(--code-bg); padding:.8rem 1rem; border-radius:6px; overflow-x:auto; }
+pre code { background:none; padding:0; }
+.meta { color:var(--muted); margin:.15rem 0; }
+li { margin:.25rem 0; }
+
+/* A slice's state lives ONLY in data-status; this renders it. */
+.slice { border:1px solid var(--line); border-left:4px solid var(--muted);
+  border-radius:6px; padding:1rem 1.1rem; margin:1rem 0; }
+.slice::before {
+  content: "Slice " attr(data-slice) " · " attr(data-priority) " · "
+           attr(data-type) " · " attr(data-status);
+  display:inline-block; margin-bottom:.6rem;
+  font:600 .72rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;
+  letter-spacing:.04em; text-transform:uppercase;
+  color:var(--muted); background:var(--code-bg);
+  padding:.4em .7em; border-radius:999px; }
+.slice[data-status="Complete"] { border-left-color:var(--ok); }
+.slice[data-status="Complete"]::before { color:var(--ok); }
+.slice[data-status="Complete"] > h3 { text-decoration:line-through;
+  text-decoration-color:var(--muted); color:var(--muted); }
+.slice[data-status="In Progress"] { border-left-color:var(--accent); }
+.slice[data-status="In Progress"]::before { color:var(--accent); }
+.slice[data-status="Blocked"] { border-left-color:var(--stop); }
+.slice[data-status="Blocked"]::before { color:var(--stop); }
+.slice dl { display:grid; grid-template-columns:max-content 1fr; gap:.35rem .9rem; margin:0; }
+.slice dt { font-weight:600; color:var(--muted); }
+.slice dd { margin:0; }
+.slice ul { margin:0; padding-left:1.15rem; }
+</style>
+</head>
+<body>
+
+<h1>Execution Plan — Scope-Partitioned Whole-Repo Mapping</h1>
+<p class="meta"><strong>Spec:</strong>
+  <a href="SPEC-scaled-partitioned-output.html">SPEC-scaled-partitioned-output.html</a>
+  — context only, never edited by the runner</p>
+<p class="meta"><strong>Output contract:</strong> <code>docs/scaled-output-layout-rfc.md</code>
+  — the authoritative directory tree and file schemas</p>
+<p class="meta"><strong>Primary target ecosystem:</strong> Unreal Engine. Milestone 1
+  partitions along Unreal modules; every other build system is Milestone 3.</p>
+<p class="meta"><strong>Progress log:</strong> <code>progress.txt</code> in this directory,
+  appended by the runner</p>
+
+<section id="execution-convention">
+<h2>Execution Convention</h2>
+<p>This plan is executed by the <code>plan-runner</code> skill, one slice per iteration.
+  A slice's state lives in the <code>data-status</code> attribute of its
+  <code>&lt;section class="slice"&gt;</code> and nowhere else; the badge you see is
+  rendered from that attribute by CSS.</p>
+<ul>
+  <li>Work exactly ONE slice per iteration. Do not start a second slice.</li>
+  <li>Each actionable slice has exactly one <code>data-status</code> attribute.</li>
+  <li><code>Complete</code> is the only completed value. Any other value counts as incomplete.</li>
+  <li>Use <code>Not Started</code>, <code>In Progress</code>, or <code>Blocked</code>
+      for incomplete work.</li>
+  <li>On completion, change that slice's <code>data-status</code> to <code>Complete</code>.
+      Nothing else needs editing — the styling follows the attribute.</li>
+  <li>Do not mark a slice <code>Complete</code> until every one of its Verify checks is
+      covered by an accepted test and the suite passes.</li>
+  <li>Skip slices with <code>data-type="HITL"</code> or <code>data-status="Blocked"</code>;
+      pick the next available AFK slice instead.</li>
+  <li>Slice numbers are stable. Add new work with a new number; never renumber
+      existing slices.</li>
+</ul>
+</section>
+
+<section id="test-context">
+<h2>Test Context</h2>
+<ul>
+  <li><strong>Framework:</strong> pytest (pytest&nbsp;&ge;&nbsp;9.0.3, pytest-cov)</li>
+  <li><strong>Full suite command:</strong>
+      <code>uv run --frozen pytest tests/ -q --tb=short</code></li>
+  <li><strong>Single-file command during a slice:</strong>
+      <code>uv run --frozen pytest tests/&lt;file&gt; -q</code></li>
+  <li><strong>Test location:</strong> <code>tests/</code>
+      (<code>testpaths</code> is set in <code>pyproject.toml</code>; fixtures live in
+      <code>tests/fixtures/</code>)</li>
+  <li><strong>Mimic for pure-function modules:</strong> <code>tests/test_cluster.py</code>
+      — builds a graph from a JSON fixture, calls the function, asserts on the returned
+      structure and on invariants such as total coverage of the input</li>
+  <li><strong>Mimic for reconciliation and rebuild behaviour:</strong>
+      <code>tests/test_stale_prune.py</code> and <code>tests/test_incremental.py</code>
+      — construct state in <code>tmp_path</code>, mutate inputs, re-run, assert on what was
+      replaced, pruned, and preserved</li>
+  <li><strong>Mimic for refusal-to-degrade behaviour:</strong>
+      <code>tests/test_build_merge_shrink_guard.py</code>,
+      <code>tests/test_incomplete_build_guard.py</code></li>
+  <li><strong>Mimic for generated-output layout:</strong> <code>tests/test_wiki.py</code>,
+      <code>tests/test_wiki_link_filename_parity.py</code>, <code>tests/test_cli_export.py</code></li>
+</ul>
+<p>House style: a module docstring opening with the issue number and the defect being
+  prevented, <code>from __future__ import annotations</code>, direct imports from
+  <code>graphify.*</code>, and <code>tmp_path</code> for anything that touches disk.
+  <code>tests/conftest.py</code> already sandboxes <code>HOME</code> for every test, so
+  installers and config writers cannot escape into the developer's real home directory.</p>
+<p><strong>Unreal fixtures.</strong> Several slices need a synthetic Unreal tree rather than a
+  real checkout. Build it once under <code>tests/fixtures/unreal/</code> as part of Slice 1.3
+  and reuse it: a <code>.uproject</code>, two game modules with
+  <code>&lt;Name&gt;.Build.cs</code> plus <code>Public/</code> and <code>Private/</code>
+  directories, one plugin with a <code>.uplugin</code> and its own module, and a populated
+  <code>Intermediate/</code> containing files that must be excluded. Keep it under 40 files —
+  the partition threshold must be injectable so tests can trigger partitioning without a
+  500-file fixture.</p>
+<p>Each slice's Verify list is the acceptance contract for the test-author agent.
+  Tests are written from those checks, not from the implementation.</p>
+</section>
+
+<section class="milestone" id="milestone-1">
+<h2>Milestone 1: MVP — One run at the root of an Unreal project produces a navigable map</h2>
+<p><strong>Goal:</strong> <code>graphify extract .</code> at the root of an Unreal project
+  completes without asking the user to pick a subfolder, partitions along Unreal modules,
+  and produces a map a human can navigate from a single entry page down to real symbols,
+  with calls and declared dependencies that cross module boundaries recorded rather than lost.</p>
+<p><strong>Core user journey proved end-to-end:</strong>
+  <a href="SPEC-scaled-partitioned-output.html#story-1">story 1</a> →
+  <a href="SPEC-scaled-partitioned-output.html#story-17">17</a> →
+  <a href="SPEC-scaled-partitioned-output.html#story-19">19</a> →
+  <a href="SPEC-scaled-partitioned-output.html#story-21">21</a>.
+  The MVP entry point is HTML only.</p>
+<p><strong>Out of scope for MVP:</strong></p>
+<ul>
+  <li>The wiki tree and every other agent-facing surface — deferred to Milestone 3, which opens
+      with it</li>
+  <li>Rename and identity reconciliation across runs — the MVP builds from scratch each time</li>
+  <li>Per-scope incremental rebuild</li>
+  <li>Oversize module splitting, diagnostics rework, global versus local god nodes,
+      cross-scope traversal</li>
+  <li>Static search, tree colouring, call-flow, root and scoped reports</li>
+  <li>Every build system other than Unreal — the directory-cut fallback covers those until
+      Milestone 3</li>
+</ul>
+
+<section class="slice"
+         id="slice-1.1"
+         data-slice="1.1"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.1: Cut a scanned file list into directory-based scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd>None</dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (new),
+      <code>ARCHITECTURE.md</code> (edit — add the module row)</dd>
+    <dt>Outcome</dt><dd><code>plan_scopes(files, scan_root, target_files_per_scope)</code>
+      returns an ordered list of scope entries that partitions the input file list by
+      directory, with no manifest reading of any kind.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Given 10 files under <code>a/</code> and 10 under <code>b/</code> with
+          <code>target_files_per_scope=8</code>, the result has at least 2 scopes</li>
+      <li>The union of all scopes' member files equals the input list exactly — no file
+          appears twice and none is dropped</li>
+      <li>Every returned entry has <code>slug</code>, <code>path</code>, <code>files</code>
+          (an int count), <code>identity</code>, and <code>status</code> equal to
+          <code>"pending"</code></li>
+      <li>3 files with <code>target_files_per_scope=3000</code> returns exactly one scope
+          whose <code>path</code> is the scan root</li>
+      <li>An empty file list returns an empty list and does not raise</li>
+      <li>Two calls with the same input return equal results, including scope order</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.2"
+         data-slice="1.2"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.2: Generate collision-free filesystem-safe scope slugs</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.1">Slice 1.1</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Every scope gets a slug that is safe as a directory name on Windows
+      and on case-insensitive filesystems, and that is unique within one plan.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li><code>Engine/Source/Runtime/Renderer</code> yields a slug matching
+          <code>^[a-z0-9][a-z0-9-]*$</code></li>
+      <li>Modules named <code>Renderer</code> and <code>renderer</code> present in the same
+          plan yield two different slugs — they must not collide on a case-insensitive
+          filesystem</li>
+      <li>A path 300 characters long yields a slug whose length fits the budget returned by
+          <code>graphify.paths.stem_filename_budget</code></li>
+      <li>Two distinct paths that normalise to the same base slug get disambiguated so no two
+          entries in one plan share a slug</li>
+      <li>The slug for a given path is identical across two separate calls</li>
+      <li>A path containing a character illegal in a Windows filename produces a slug
+          containing no such character</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.3"
+         data-slice="1.3"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.3: Discover Unreal modules as scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.2">Slice 1.2</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit),
+      <code>tests/fixtures/unreal/</code> (new)</dd>
+    <dt>Outcome</dt><dd>An Unreal tree is partitioned along its build modules — one scope per
+      <code>&lt;Name&gt;.Build.cs</code> — with identity taken from the declared module name.
+      Traces <a href="SPEC-scaled-partitioned-output.html#story-3">story 3</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A tree with <code>Source/MyGame/MyGame.Build.cs</code> and
+          <code>Source/MyGameEditor/MyGameEditor.Build.cs</code> produces exactly 2 manifest
+          scopes</li>
+      <li>A module's <code>identity</code> is derived from the declared module name, so a
+          module whose directory is renamed but whose <code>.Build.cs</code> name is unchanged
+          keeps the same identity</li>
+      <li>A module's <code>Public/</code> and <code>Private/</code> files land in one scope,
+          not two</li>
+      <li>A plugin with a <code>.uplugin</code> and two modules under its
+          <code>Source/</code> produces 2 scopes, each recording the owning plugin</li>
+      <li>Source files under <code>Source/</code> that belong to no module still appear in some
+          scope — the total file coverage invariant from Slice 1.1 still holds</li>
+      <li>The plan records <code>strategy == "manifest"</code> when at least one module was
+          found, and <code>"directory"</code> for a tree containing no
+          <code>.uproject</code>, <code>.uplugin</code>, or <code>.Build.cs</code></li>
+      <li>A <code>.Build.cs</code> whose contents cannot be parsed still yields a scope, using
+          the filename stem as the module name rather than raising</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.4"
+         data-slice="1.4"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.4: Exclude Unreal generated and vendored trees from the scan</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.3">Slice 1.3</a></dd>
+    <dt>Files</dt><dd><code>graphify/detect.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Build output, generated code, and vendored third-party source are
+      excluded from every scope, so the map describes the project rather than its intermediates.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Files under <code>Intermediate/</code>, <code>Binaries/</code>,
+          <code>Saved/</code>, and <code>DerivedDataCache/</code> at any depth appear in no
+          scope's file list</li>
+      <li>A generated <code>*.gen.cpp</code> under <code>Intermediate/</code> is excluded, so a
+          symbol defined once in <code>Public/</code> is not also defined by a generated file</li>
+      <li>Files under <code>ThirdParty/</code> are excluded by default</li>
+      <li>A file legitimately named <code>IntermediateResult.cpp</code> sitting outside any
+          excluded directory is <em>not</em> excluded — the match is on directory name, not
+          substring</li>
+      <li>The excluded file count is reported in the run summary, so the omission is stated
+          rather than silent</li>
+      <li>A non-Unreal tree containing a directory called <code>Binaries</code> is unaffected
+          when no Unreal manifest was detected</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.5"
+         data-slice="1.5"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.5: Persist the partition plan with per-scope status</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.1">Slice 1.1</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>The plan round-trips through <code>graphify-out/scopes.json</code>
+      and a scope's status can be advanced and re-read while a run is in flight.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li><code>save_plan</code> then <code>load_plan</code> returns a plan equal to the one
+          saved</li>
+      <li>The written JSON has top-level <code>version</code>, <code>generated_at</code>,
+          <code>scan_root</code>, <code>strategy</code>, and <code>scopes</code></li>
+      <li>Advancing one scope to <code>"building"</code> and reloading shows that scope
+          <code>"building"</code> and every other scope unchanged</li>
+      <li>Setting a status not in
+          {<code>pending</code>, <code>building</code>, <code>built</code>,
+          <code>cached</code>, <code>failed</code>} raises <code>ValueError</code> naming the
+          allowed values</li>
+      <li><code>load_plan</code> on a directory with no <code>scopes.json</code> returns
+          <code>None</code> rather than raising</li>
+      <li>A pre-existing <code>scopes.json</code> is still valid JSON after a save that is
+          interrupted — the write goes through
+          <code>graphify.paths.write_json_atomic</code></li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.6"
+         data-slice="1.6"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.6: Qualify node identifiers by scope</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.1">Slice 1.1</a></dd>
+    <dt>Files</dt><dd><code>graphify/build.py</code> (edit), <code>graphify/ids.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Nodes built for a scope carry a scope-qualified identifier, so two
+      modules containing an identically named file never merge. Unreal makes this acute:
+      dozens of modules ship a <code>Private/Module.cpp</code> or a
+      <code>Public/Types.h</code>. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-46">story 46</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Two scopes each containing <code>Private/Module.cpp</code> produce two distinct node
+          ids in the combined graph</li>
+      <li>A qualified id contains its scope slug and still satisfies the existing
+          <code>normalize_id</code> contract asserted in
+          <code>tests/test_id_normalization_contract.py</code></li>
+      <li>Every edge inside a scope still has both endpoints present after qualification —
+          zero dangling endpoints introduced</li>
+      <li>Building without a scope produces ids byte-identical to the current behaviour, so
+          <code>tests/test_node_id_canonical.py</code> still passes unchanged</li>
+      <li>Qualifying the same scope twice is idempotent — a second pass does not double the
+          prefix</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.7"
+         data-slice="1.7"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.7: Build one scope at a time, writing artifacts as each finishes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.5">Slice 1.5</a>,
+      <a href="#slice-1.6">Slice 1.6</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit),
+      <code>graphify/cli.py</code> (edit)</dd>
+    <dt>Do not touch</dt><dd><code>graphify/extract.py</code> — the per-file extraction path
+      is unchanged by this slice</dd>
+    <dt>Outcome</dt><dd>Each scope is extracted, built, and written to
+      <code>graphify-out/scopes/&lt;slug&gt;/graph.json</code> before the next scope starts.
+      Traces <a href="SPEC-scaled-partitioned-output.html#story-9">story 9</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A 2-scope fixture produces
+          <code>scopes/&lt;slug&gt;/graph.json</code> for both scopes</li>
+      <li>After building only the first scope, that scope's graph file exists on disk and its
+          status is <code>"built"</code> while the second is still <code>"pending"</code></li>
+      <li>A built scope entry has a non-empty <code>content_hash</code> and
+          <code>built_at</code></li>
+      <li>A scope whose extraction raises is left with status <code>"failed"</code> and the
+          loop still builds the remaining scopes</li>
+      <li>A scope graph loads via <code>graphify.paths.load_node_link_graph</code> and
+          contains only nodes whose ids belong to that scope</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.8"
+         data-slice="1.8"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.8: Derive a scope card from a built scope graph</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.7">Slice 1.7</a></dd>
+    <dt>Files</dt><dd><code>graphify/scope_card.py</code> (new),
+      <code>ARCHITECTURE.md</code> (edit — add the module row)</dd>
+    <dt>Outcome</dt><dd><code>build_card(G, scope_entry, analysis)</code> returns the scope's
+      public interface, and it is written to
+      <code>scopes/&lt;slug&gt;/card.json</code>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>The card has <code>slug</code>, <code>label</code>, <code>domain</code>,
+          <code>path</code>, <code>wiki_path</code>, <code>counts</code>,
+          <code>health</code>, <code>god_nodes</code>, <code>exports</code>,
+          <code>unresolved_refs</code>, and <code>cross_scope</code></li>
+      <li><code>counts.nodes</code> equals <code>G.number_of_nodes()</code> and
+          <code>counts.edges</code> equals <code>G.number_of_edges()</code></li>
+      <li>The card contains no full node list — serialising a 5,000-node graph produces a
+          card under 100 KB</li>
+      <li>A symbol declared in the module's <code>Public/</code> tree appears in
+          <code>exports</code>; one declared only in <code>Private/</code> does not</li>
+      <li><code>unresolved_refs</code> contains a name called but not defined in the scope,
+          and that name is absent from <code>exports</code></li>
+      <li>A graph with zero nodes produces a valid card with zero counts rather than raising</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.9"
+         data-slice="1.9"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.9: Join unresolved references against exports across scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.8">Slice 1.8</a></dd>
+    <dt>Files</dt><dd><code>graphify/scope_link.py</code> (new),
+      <code>ARCHITECTURE.md</code> (edit — add the module row)</dd>
+    <dt>Outcome</dt><dd><code>link_scopes(cards)</code> returns cross-scope edges, per-peer
+      coupling counts, and the list of references that resolve nowhere — a pure function that
+      touches no filesystem. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-42">story 42</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Card A with <code>unresolved_refs: ["FSceneView"]</code> and card B with
+          <code>exports: ["FSceneView"]</code> produce exactly one edge from A to B</li>
+      <li>An unresolved name exported by no card produces zero edges and one entry in the
+          globally-unresolved list</li>
+      <li>A name exported by both B and C is recorded as ambiguous and is not silently bound
+          to whichever card was seen first</li>
+      <li>After linking, A's <code>cross_scope</code> entry for B has <code>out == 1</code>
+          and B's entry for A has <code>in == 1</code></li>
+      <li>A node with 3 in-scope edges and 4 cross-scope edges reports a global degree of 7,
+          which differs from its in-scope degree</li>
+      <li>A single-card input returns zero edges, zero unresolved, and does not raise</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.10"
+         data-slice="1.10"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.10: Seed cross-scope edges from declared module dependencies</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.9">Slice 1.9</a></dd>
+    <dt>Files</dt><dd><code>graphify/scope_link.py</code> (edit),
+      <code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Module dependencies declared in <code>.Build.cs</code> become
+      cross-scope edges directly, so the coupling graph is correct even where C++ symbol
+      resolution is weak. This is the single biggest quality lever available on Unreal and it
+      de-risks domain clustering.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A module listing <code>RenderCore</code> in
+          <code>PublicDependencyModuleNames</code> produces one edge to the
+          <code>RenderCore</code> scope, marked with a declared provenance</li>
+      <li>A dependency listed in <code>PrivateDependencyModuleNames</code> also produces an
+          edge, distinguishable from a public one</li>
+      <li>A declared dependency naming a module absent from the scan is recorded as unresolved
+          rather than dropped</li>
+      <li>A pair that has both a declared dependency and a symbol-join edge yields one edge
+          carrying both provenances, not two edges</li>
+      <li>A module declaring no dependencies produces no declared edges and does not raise</li>
+      <li>A run over a non-Unreal tree produces the symbol-join edges alone, unchanged</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.11"
+         data-slice="1.11"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.11: Assemble the root index graph</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.10">Slice 1.10</a></dd>
+    <dt>Files</dt><dd><code>graphify/build.py</code> (edit),
+      <code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd><code>graphify-out/graph.json</code> becomes the index graph: scopes,
+      files, and cross-scope edges, declaring itself partitioned. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-38">story 38</a> and
+      <a href="SPEC-scaled-partitioned-output.html#story-39">39</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>The root graph's <code>graph</code> metadata has <code>partitioned: true</code>,
+          <code>scope_index: "scopes.json"</code>, and
+          <code>levels: ["domain", "scope", "community"]</code></li>
+      <li>The root graph contains one node per scope and one node per source file, and zero
+          symbol-level nodes</li>
+      <li>Every cross-scope edge returned by <code>link_scopes</code> is present in the root
+          graph</li>
+      <li>No scope's own <code>graph.json</code> contains any cross-scope edge — the
+          index-only rule holds</li>
+      <li>The root graph loads via <code>graphify.paths.load_node_link_graph</code> without
+          special-casing</li>
+      <li>A non-partitioned run writes a root graph with no <code>partitioned</code> key, so
+          existing readers see today's document</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.12"
+         data-slice="1.12"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.12: Cluster scopes into hub-labelled domains</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.10">Slice 1.10</a></dd>
+    <dt>Files</dt><dd><code>graphify/domains.py</code> (new),
+      <code>ARCHITECTURE.md</code> (edit — add the module row)</dd>
+    <dt>Outcome</dt><dd><code>cluster_domains(cross_scope_edges, scopes)</code> assigns every
+      scope to exactly one domain, labelled with the module name of its most-connected member.
+      Hub labelling is chosen over a common-path-prefix scheme because Unreal's directory
+      hierarchy is shallow — most modules sit directly under <code>Runtime/</code>, so path
+      prefixes would give many domains the same useless name, whereas module names are already
+      conceptual.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Two scopes with 50 edges between them and 1 edge each to a third scope land in the
+          same domain, and the third does not</li>
+      <li>A domain's label equals the module name of its member with the highest cross-scope
+          degree</li>
+      <li>Two domains whose hubs share a name are disambiguated so no two domains carry the
+          same label</li>
+      <li>Every scope in the input appears in exactly one domain</li>
+      <li>Two calls with the same input return identical domain slugs and labels</li>
+      <li>Zero cross-scope edges yields one domain per scope rather than raising or returning
+          an empty result</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.13"
+         data-slice="1.13"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.13: Render the domain-map entry page</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.12">Slice 1.12</a></dd>
+    <dt>Files</dt><dd><code>graphify/exporters/html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd><code>graphify-out/index.html</code> shows the project as a handful of
+      domains and links down into each one. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-17">story 17</a> and
+      <a href="SPEC-scaled-partitioned-output.html#story-18">18</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li><code>index.html</code> is written at the output root of a partitioned run</li>
+      <li>It contains one link per domain, each pointing at a
+          <code>domains/&lt;slug&gt;.html</code> file that exists on disk</li>
+      <li>Each domain page links to every scope in that domain, and each of those targets
+          exists on disk</li>
+      <li>The emitted HTML references no <code>http://</code> or <code>https://</code>
+          resource, so it renders offline from local disk</li>
+      <li>A run with a single domain still writes a valid page containing that domain</li>
+      <li>The page's rendered node count does not exceed
+          <code>MAX_NODES_FOR_VIZ</code></li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.14"
+         data-slice="1.14"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.14: Render a scope page with its cross-scope coupling panel</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.13">Slice 1.13</a></dd>
+    <dt>Files</dt><dd><code>graphify/exporters/html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd><code>scopes/&lt;slug&gt;/graph.html</code> shows node-level detail
+      plus a panel of peer modules sourced from <code>card.json</code>. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-21">story 21</a>,
+      <a href="SPEC-scaled-partitioned-output.html#story-22">22</a>, and
+      <a href="SPEC-scaled-partitioned-output.html#story-23">23</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>The page contains individual symbol nodes, not community aggregates, for a scope of
+          200 nodes</li>
+      <li>The coupling panel lists each peer named in the scope's <code>card.json</code> with
+          its <code>out</code> and <code>in</code> counts</li>
+      <li>Every panel entry's link resolves to a file that exists on disk</li>
+      <li>No node on the page has an id belonging to another scope — out-of-scope call targets
+          produce no stub nodes</li>
+      <li>A scope with an empty <code>cross_scope</code> list renders the page with the panel
+          stating there is no cross-scope coupling, rather than omitting the panel</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.15"
+         data-slice="1.15"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.15: Label communities deterministically in a partitioned run</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.7">Slice 1.7</a></dd>
+    <dt>Files</dt><dd><code>graphify/cluster.py</code> (edit),
+      <code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A partitioned run labels every community via
+      <code>label_communities_by_hub</code> and never calls an LLM to do it, so labels — and
+      therefore every generated path that contains one — are stable between runs. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-49">story 49</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Two partitioned runs over the same fixture produce identical labels for every
+          community</li>
+      <li>A community's label equals the <code>label</code> attribute of its highest-degree
+          member</li>
+      <li>With an LLM backend configured to raise on any call, a partitioned run still
+          completes and still produces labels</li>
+      <li>Editing a file in scope A does not change any label in scope B</li>
+      <li>A non-partitioned run's labelling behaviour is unchanged — the existing
+          <code>tests/test_community_hub_labels.py</code> and
+          <code>tests/test_labeling.py</code> still pass</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-1.16"
+         data-slice="1.16"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 1.16: Auto-partition above the corpus threshold with an opt-out</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.14">Slice 1.14</a>,
+      <a href="#slice-1.15">Slice 1.15</a></dd>
+    <dt>Files</dt><dd><code>graphify/cli.py</code> (edit),
+      <code>graphify/detect.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A root run above the existing file-count threshold partitions
+      automatically and never prompts; below it, output is unchanged. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-5">story 5</a>,
+      <a href="SPEC-scaled-partitioned-output.html#story-6">6</a>, and
+      <a href="SPEC-scaled-partitioned-output.html#story-57">57</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A 20-file fixture produces exactly the file set it produces today, with no
+          <code>scopes/</code> directory and no <code>scopes.json</code></li>
+      <li>A fixture above the threshold produces <code>scopes.json</code> and per-scope
+          directories without any prompt</li>
+      <li>Running with stdin closed completes in both cases — nothing reads from stdin</li>
+      <li><code>--no-partition</code> on the large fixture produces the flat single-graph
+          output</li>
+      <li><code>--partition</code> on the small fixture produces the partitioned output</li>
+      <li>The threshold is injectable so a test can trigger partitioning with a 20-file
+          fixture</li>
+    </ul></dd>
+  </dl>
+</section>
+
+</section>
+
+<section class="milestone" id="milestone-2">
+<h2>Milestone 2: Trust — identity over time, honest failure, correct diagnostics</h2>
+<p class="meta">Builds on the MVP. Do not start until every Milestone 1 slice is Complete.</p>
+<p><strong>Goal:</strong> the map stays correct and believable across repeated runs — renames
+  do not orphan output, failures are visible, what the map cannot see is declared, health
+  warnings mean something, and a rebuild costs only what changed.</p>
+
+<section class="slice"
+         id="slice-2.1"
+         data-slice="2.1"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.1: Stop reporting cross-scope references as dangling edges</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.8">Slice 1.8</a></dd>
+    <dt>Files</dt><dd><code>graphify/diagnostics.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Per-scope health checks treat that scope's
+      <code>unresolved_refs</code> as expected, so a healthy partitioned project emits no
+      health warning. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-40">story 40</a> and
+      <a href="SPEC-scaled-partitioned-output.html#story-41">41</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A 3-scope fixture where every cross-scope call resolves in another scope produces
+          zero <code>GRAPH HEALTH WARNING</code> lines</li>
+      <li>A scope containing a reference that is in neither its own graph nor any
+          <code>unresolved_refs</code> allowlist still produces a warning</li>
+      <li>The allowlist applies only to the scope it came from — scope A's unresolved names do
+          not suppress a warning in scope B</li>
+      <li>Non-partitioned diagnostics behaviour is unchanged; existing
+          <code>tests/test_multigraph_diagnostics.py</code> still passes</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.2"
+         data-slice="2.2"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.2: Report globally unresolved references once at the root</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.1">Slice 2.1</a></dd>
+    <dt>Files</dt><dd><code>graphify/diagnostics.py</code> (edit),
+      <code>graphify/scope_link.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>References that resolve nowhere in the whole project are reported once,
+      after linking, at the root.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A name referenced in two different scopes and exported by none appears exactly once
+          in the root report, not once per scope</li>
+      <li>A name referenced in scope A and exported by scope B does not appear at all</li>
+      <li>The report names the referencing scopes for each unresolved name</li>
+      <li>Zero globally unresolved names produces no warning section rather than an empty one</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.3"
+         data-slice="2.3"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 2.3: Distinguish project-wide hubs from scope-local hubs</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.9">Slice 1.9</a></dd>
+    <dt>Files</dt><dd><code>graphify/analyze.py</code> (edit),
+      <code>graphify/scope_link.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Global god nodes are computed from summed cross-scope degree during
+      linking, and per-scope lists are labelled as local. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-45">story 45</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A node with degree 5 in its own scope and 40 cross-scope edges outranks a node with
+          degree 30 entirely inside one scope, in the global list</li>
+      <li>The per-scope god node list is unchanged by cross-scope degree — it still ranks by
+          in-scope degree only</li>
+      <li>Each list is emitted with a marker distinguishing global from scope-local</li>
+      <li>With zero cross-scope edges, the global list equals the union of per-scope rankings
+          by degree</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.4"
+         data-slice="2.4"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.4: Split an oversize module into sub-scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.3">Slice 1.3</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A module far above the target size is cut into sub-scopes so no scope
+      breaches the per-scope size budget. Unreal's <code>Engine</code> module alone is larger
+      than the whole target range.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A module of 12,000 files with a target of 3,000 produces multiple sub-scopes, none
+          above the target</li>
+      <li>Each sub-scope's slug is derived from the parent module's slug, so its origin is
+          readable from the path</li>
+      <li>Every sub-scope records the parent module as its identity ancestor, so a later rename
+          of the module still matches</li>
+      <li>The file coverage invariant holds — splitting drops no file and duplicates none</li>
+      <li>A module at or below the target is not split</li>
+      <li>The split is deterministic across two runs</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.5"
+         data-slice="2.5"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.5: Declare what the map cannot see</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.8">Slice 1.8</a></dd>
+    <dt>Files</dt><dd><code>graphify/scope_card.py</code> (edit),
+      <code>graphify/exporters/html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Each scope reports how many files it contains that no extractor can
+      read — above all Unreal's binary <code>.uasset</code> Blueprints, which can hold most of
+      a game's gameplay logic. Silent omission is a defect under the spec's honesty
+      requirement.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A scope containing 30 <code>.uasset</code> files and 10 <code>.cpp</code> files
+          reports 30 unmapped files in its card</li>
+      <li>The unmapped count is broken down by extension, so a reader can tell Blueprint assets
+          from other binaries</li>
+      <li>The scope's HTML page states the unmapped count rather than presenting the graph as
+          complete coverage</li>
+      <li>A scope with no unmapped files reports zero and its page makes no such claim</li>
+      <li>Files excluded by Slice 1.4 are not counted as unmapped — they were deliberately
+          out of scope, not unreadable</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.6"
+         data-slice="2.6"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.6: Match a moved module to its previous scope by declared name</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.3">Slice 1.3</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd><code>reconcile_plans(new_plan, previous_plan)</code> recognises a
+      module that moved directory as the same scope. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-52">story 52</a> and
+      <a href="SPEC-scaled-partitioned-output.html#story-53">53</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A module moved from <code>Source/Combat</code> to
+          <code>Plugins/Combat/Source/Combat</code>, keeping its declared name, reconciles to
+          the previous scope marked as renamed — not as one deletion plus one addition</li>
+      <li>The same module with every source file edited but not moved reconciles as unchanged
+          identity and is not marked renamed</li>
+      <li>A module that both moved and had files edited is still matched by identity</li>
+      <li>Two different modules never reconcile to the same previous scope</li>
+      <li><code>content_hash</code> differing between runs does not by itself produce a rename</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.7"
+         data-slice="2.7"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 2.7: Match a moved directory-cut scope by member-file overlap</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.6">Slice 2.6</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A scope with no manifest is matched to its predecessor when its member
+      paths overlap above the similarity threshold.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A scope whose member paths have Jaccard similarity 0.9 with a previous scope
+          reconciles as that scope renamed</li>
+      <li>A scope with similarity 0.3 does not match and is treated as new</li>
+      <li>When two previous scopes both exceed the threshold, the higher similarity wins and
+          the other is not double-matched</li>
+      <li>A brand-new scope sharing no files with anything previous is treated as new</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.8"
+         data-slice="2.8"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.8: Move a renamed scope's artifacts and keep its slug history</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.6">Slice 2.6</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit),
+      <code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A rename moves <code>scopes/&lt;old&gt;/</code> instead of rebuilding,
+      appending the old slug to <code>previous_slugs</code>. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-54">story 54</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>After a rename, <code>scopes/&lt;new&gt;/graph.json</code> exists and
+          <code>scopes/&lt;old&gt;/</code> does not</li>
+      <li>The scope entry's <code>previous_slugs</code> contains the old slug</li>
+      <li>The moved graph file's contents are byte-identical to the pre-rename file — the
+          scope was not re-extracted</li>
+      <li>A scope that changed domain has its artifacts under the new domain and nothing left
+          under the old one</li>
+      <li>Renaming twice accumulates both old slugs in order</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.9"
+         data-slice="2.9"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 2.9: Remove deleted scopes and add new ones on reconcile</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.8">Slice 2.8</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A module deleted from the project loses its scope and its artifacts; a
+      module added gets one. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-55">story 55</a> and
+      <a href="SPEC-scaled-partitioned-output.html#story-56">56</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A scope present in the previous plan and absent from the new one is removed from
+          <code>scopes.json</code> and its <code>scopes/&lt;slug&gt;/</code> directory is gone</li>
+      <li>A newly added module appears with status <code>"pending"</code></li>
+      <li>Deleting one scope leaves every other scope's artifacts byte-identical</li>
+      <li>Cross-scope edges pointing at the deleted scope are removed from the root graph</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.10"
+         data-slice="2.10"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.10: Rebuild only the scopes whose files changed</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.9">Slice 2.9</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit),
+      <code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A second run after editing files in one module rebuilds that scope and
+      marks the rest <code>cached</code>. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-14">story 14</a> and
+      <a href="SPEC-scaled-partitioned-output.html#story-15">15</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Editing one file in scope A and re-running leaves A with status <code>"built"</code>
+          and every other scope <code>"cached"</code></li>
+      <li>Cached scopes' <code>graph.json</code> files are byte-identical to the previous run's</li>
+      <li>Every scope still appears in <code>scopes.json</code> after the second run — cached
+          scopes are not omitted</li>
+      <li>Re-running with no changes at all marks every scope <code>"cached"</code> and
+          rewrites no scope graph</li>
+      <li>Cross-scope edges are re-linked after a partial rebuild, so an edge from the rebuilt
+          scope to an unchanged one is still present in the root graph</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.11"
+         data-slice="2.11"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 2.11: Keep and mark a failed scope's previous artifacts</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.10">Slice 2.10</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit),
+      <code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A scope that fails to build retains its prior artifacts, is marked
+      stale in the output, and the run exits non-zero with a machine-readable summary. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-13">story 13</a> and
+      <a href="SPEC-scaled-partitioned-output.html#story-58">58</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A scope whose extraction raises on the second run still has the first run's
+          <code>graph.json</code> on disk afterwards, byte-identical</li>
+      <li>That scope's entry has status <code>"failed"</code> and retains its previous
+          <code>built_at</code></li>
+      <li>The run's exit code is non-zero when any scope failed and zero when none did</li>
+      <li>The summary written at the end names each failed scope and the error</li>
+      <li>The scope's HTML page states that it is stale, so a reader is never shown old data
+          as current</li>
+      <li>The other scopes complete and their artifacts are fresh</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.12"
+         data-slice="2.12"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 2.12: Refuse to replace a complete scope graph with a shrunken one</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.11">Slice 2.11</a></dd>
+    <dt>Files</dt><dd><code>graphify/build.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>The existing shrink guard applies at scope granularity. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-48">story 48</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A rebuild of one scope that would drop its node count from 500 to 40 with no
+          corresponding file deletions is refused and the previous graph survives</li>
+      <li>A rebuild that drops nodes because files were genuinely deleted is allowed</li>
+      <li>The refusal is reported in the run summary, not silent</li>
+      <li>A shrink in scope A does not block scope B from being written</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.13"
+         data-slice="2.13"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 2.13: Resolve impact analysis across scope boundaries</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.11">Slice 1.11</a></dd>
+    <dt>Files</dt><dd><code>graphify/affected.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd><code>affected</code> resolves on the root index first and faults in
+      only the scope graphs it needs. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-43">story 43</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A header in scope A that is included only from scope B reports the scope B caller in
+          its affected set</li>
+      <li>Running against a 5-scope partition loads fewer than 5 scope graphs when only 2 are
+          on the path</li>
+      <li>The result is identical to what the equivalent unpartitioned graph produces for the
+          same project</li>
+      <li>A file with no cross-scope callers reports the same set it does today</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.14"
+         data-slice="2.14"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 2.14: Declare a traversal bounded when it stops at a scope edge</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.13">Slice 2.13</a></dd>
+    <dt>Files</dt><dd><code>graphify/affected.py</code> (edit),
+      <code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A traversal run against a single scope graph says so rather than
+      implying the trail ends. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-44">story 44</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A path query confined to one scope whose target is in another scope reports that the
+          traversal was scope-bounded and names the boundary crossed</li>
+      <li>A path query that completes entirely inside one scope emits no such notice</li>
+      <li>The notice appears in the command's output, not only in a debug log</li>
+      <li>The same query run against the root index reports the full path with no notice</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-2.15"
+         data-slice="2.15"
+         data-type="HITL"
+         data-priority="P1"
+         data-status="Blocked">
+  <h3>Slice 2.15: Benchmark a real Unreal project</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.11">Slice 2.11</a></dd>
+    <dt>Needs from human</dt><dd>Which Unreal project to benchmark against and where a local
+      checkout lives; whether the engine tree is included or only the game's own
+      <code>Source/</code> and <code>Plugins/</code>; and whether the resulting module, node,
+      and edge counts may be published in <code>BENCHMARKS.md</code>. The runner cannot clone
+      a multi-hundred-gigabyte checkout or decide what is publishable.</dd>
+    <dt>Files</dt><dd><code>BENCHMARKS.md</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A recorded whole-project partitioned run on a real Unreal checkout,
+      at least an order of magnitude larger than the current ERPNext checkpoint.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>The run completes without a prompt and produces a scope count, node count, edge
+          count, and wall-clock figure</li>
+      <li>Every artifact produced is within the size budgets in the spec</li>
+      <li>The recorded entry states the engine version and the commit of the benchmarked
+          project, so the number is reproducible</li>
+      <li>The unmapped-file count from Slice 2.5 is recorded alongside, so the coverage the
+          number represents is stated</li>
+    </ul></dd>
+  </dl>
+</section>
+
+</section>
+
+<section class="milestone" id="milestone-3">
+<h2>Milestone 3: Reach — agent surfaces, search, secondary renderers, other build systems</h2>
+<p class="meta">Builds on Milestones 1 and 2. Opens with the wiki, which was deferred out of
+  the MVP.</p>
+<p><strong>Goal:</strong> every consumer surface and every supported build system reaches the
+  same quality bar as the MVP's HTML path.</p>
+
+<section class="slice"
+         id="slice-3.1"
+         data-slice="3.1"
+         data-type="AFK"
+         data-priority="P0"
+         data-status="Complete">
+  <h3>Slice 3.1: Write the wiki as a nested domain/scope/community tree</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.15">Slice 1.15</a>,
+      <a href="#slice-1.12">Slice 1.12</a></dd>
+    <dt>Files</dt><dd><code>graphify/wiki.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>The wiki becomes one crawlable tree whose hierarchy is in the paths,
+      and regenerating one scope leaves every other scope's articles untouched. This is the
+      agent entry point; it is P0 despite sitting in Milestone 3. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-32">story 32</a>,
+      <a href="SPEC-scaled-partitioned-output.html#story-33">33</a>,
+      <a href="SPEC-scaled-partitioned-output.html#story-50">50</a>, and
+      <a href="SPEC-scaled-partitioned-output.html#story-51">51</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li><code>wiki/index.md</code> links to one entry per domain and contains no
+          per-community bullets</li>
+      <li><code>wiki/&lt;domain&gt;/index.md</code> links to each scope in that domain, and
+          <code>wiki/&lt;domain&gt;/&lt;scope&gt;/index.md</code> links to each community in
+          that scope</li>
+      <li>Regenerating scope A's wiki leaves every file under scope B's wiki directory present
+          and unmodified</li>
+      <li>Two scopes each containing a community labelled <code>Parser</code> each produce
+          <code>Parser.md</code> in their own directory, and neither is named
+          <code>Parser_2</code></li>
+      <li>Every article is under 20 KB</li>
+      <li>Every relative link emitted in a wiki file resolves to a file that exists</li>
+      <li>A non-partitioned run writes the flat wiki exactly as today — the existing
+          <code>tests/test_wiki.py</code> assertions still hold</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.2"
+         data-slice="3.2"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.2: Cross-link wiki articles across scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.1">Slice 3.1</a></dd>
+    <dt>Files</dt><dd><code>graphify/wiki.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A community article links to the articles of communities it depends on,
+      including ones in other modules. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-36">story 36</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>An article for a community that calls into another scope contains a relative link to
+          that scope's community article</li>
+      <li>Every such link resolves to a file that exists</li>
+      <li>The cross-link count per article stays within the existing cap</li>
+      <li>An article with no cross-scope dependencies emits no cross-scope link section</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.3"
+         data-slice="3.3"
+         data-type="AFK"
+         data-priority="P2"
+         data-status="Complete">
+  <h3>Slice 3.3: Mirror the wiki hierarchy into the Obsidian vault</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.2">Slice 3.2</a></dd>
+    <dt>Files</dt><dd><code>graphify/export.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>The Obsidian vault's folder structure mirrors the wiki tree.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Every wiki article has a corresponding vault note at the mirrored path</li>
+      <li>Wiki links resolve inside the vault — the existing dangling-member and filename-cap
+          guarantees still hold</li>
+      <li>Vault note filenames stay within the existing filename cap on Windows</li>
+      <li>A non-partitioned run produces the flat vault exactly as today</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.4"
+         data-slice="3.4"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.4: Build the static search index</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.8">Slice 1.8</a></dd>
+    <dt>Files</dt><dd><code>graphify/search_index.py</code> (new),
+      <code>ARCHITECTURE.md</code> (edit — add the module row)</dd>
+    <dt>Outcome</dt><dd><code>search-index.json</code> maps every symbol, community, and scope
+      name to its owning scope and target page.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A symbol exported by scope A has a record whose target page is scope A's page and
+          whose kind is the symbol kind</li>
+      <li>A community label and a scope label each produce a record with the correct kind</li>
+      <li>The same name in two scopes produces two records, not one</li>
+      <li>The index is under 8 MB for a 50,000-record input, or is sharded by domain when it
+          is not</li>
+      <li>Two builds over the same input produce identical index documents</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.5"
+         data-slice="3.5"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.5: Add search to every generated HTML page</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.4">Slice 3.4</a></dd>
+    <dt>Files</dt><dd><code>graphify/exporters/html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Every generated page carries a search control backed by the static
+      index. Traces <a href="SPEC-scaled-partitioned-output.html#story-24">story 24</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li><code>index.html</code>, each domain page, and each scope page all reference the
+          search index</li>
+      <li>Every target page named in the index exists on disk</li>
+      <li>The pages reference no external resource, so search works offline from local disk</li>
+      <li>A run with an empty index still produces pages that render</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.6"
+         data-slice="3.6"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.6: Colour the whole-project tree by domain</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.12">Slice 1.12</a></dd>
+    <dt>Files</dt><dd><code>graphify/tree_html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd><code>GRAPH_TREE.html</code> shows the whole project with each node
+      coloured by the domain that owns it. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-25">story 25</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Files in two different domains render with two different colours</li>
+      <li>Every domain in <code>scopes.json</code> appears in the tree's legend</li>
+      <li>A file belonging to no scope still renders, with a neutral colour rather than being
+          omitted</li>
+      <li>A non-partitioned run renders the tree exactly as today</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.7"
+         data-slice="3.7"
+         data-type="AFK"
+         data-priority="P2"
+         data-status="Complete">
+  <h3>Slice 3.7: Link the tree's truncation marker to its owning scope</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.6">Slice 3.6</a></dd>
+    <dt>Files</dt><dd><code>graphify/tree_html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A directory truncated at <code>DEFAULT_MAX_CHILDREN</code> ends in a
+      marker that links onward instead of a dead leaf. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-26">story 26</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A directory with 250 children renders a truncation marker whose link points at the
+          owning scope's page</li>
+      <li>That link target exists on disk</li>
+      <li>A directory with 5 children renders no marker</li>
+      <li>The marker still states how many children were omitted</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.8"
+         data-slice="3.8"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.8: Write one call-flow diagram per scope</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.7">Slice 1.7</a></dd>
+    <dt>Files</dt><dd><code>graphify/callflow_html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Each scope gets its own call-flow HTML under its own directory. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-27">story 27</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A 3-scope partition produces 3 call-flow files, one under each
+          <code>scopes/&lt;slug&gt;/</code></li>
+      <li>Each file's sections are drawn only from that scope's communities</li>
+      <li>A scope with fewer communities than <code>max_sections</code> produces no overflow
+          bucket</li>
+      <li>A non-partitioned run writes the single call-flow file exactly as today</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.9"
+         data-slice="3.9"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.9: Generate the root report over domains and coupling</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.3">Slice 2.3</a></dd>
+    <dt>Files</dt><dd><code>graphify/report.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>The root <code>GRAPH_REPORT.md</code> covers domains, cross-domain
+      coupling, and project-wide hubs. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-28">story 28</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>The root report names every domain and no individual community</li>
+      <li>It lists the strongest cross-domain couplings with their edge counts</li>
+      <li>It lists the global god nodes, marked as global</li>
+      <li>It is under 100 KB for a 500-scope partition</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.10"
+         data-slice="3.10"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.10: Generate today's report per scope</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.9">Slice 3.9</a></dd>
+    <dt>Files</dt><dd><code>graphify/report.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Each scope gets the familiar report, scoped to it. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-29">story 29</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Each <code>scopes/&lt;slug&gt;/GRAPH_REPORT.md</code> contains the same section
+          headings the current flat report contains</li>
+      <li>Its community list contains only that scope's communities</li>
+      <li>Its god node list is marked scope-local</li>
+      <li>Each is under 100 KB</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.11"
+         data-slice="3.11"
+         data-type="AFK"
+         data-priority="P2"
+         data-status="Complete">
+  <h3>Slice 3.11: Serve stale links from a scope's previous slugs</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.8">Slice 2.8</a></dd>
+    <dt>Files</dt><dd><code>graphify/exporters/html.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A link to a renamed module's old path still resolves. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-30">story 30</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>After a rename, a file at the old scope path exists and points at the new one</li>
+      <li>Its content names both the old and the new slug so a reader understands what
+          happened</li>
+      <li>A scope that was never renamed produces no such file</li>
+      <li>A scope renamed twice resolves from both previous slugs</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.12"
+         data-slice="3.12"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.12: Discover npm workspace members as scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.3">Slice 1.3</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A repo whose root <code>package.json</code> declares workspaces is
+      partitioned along those workspace members.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A root <code>package.json</code> with <code>workspaces: ["packages/*"]</code> and
+          two member packages produces exactly 2 manifest scopes</li>
+      <li>Identity comes from the package's declared <code>name</code>, not its directory</li>
+      <li>Files outside every workspace member still get a scope — total coverage holds</li>
+      <li>A malformed <code>package.json</code> falls back to directory cut without raising</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.13"
+         data-slice="3.13"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.13: Discover Cargo workspace members as scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.12">Slice 3.12</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A Cargo workspace is partitioned along its member crates.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A workspace <code>Cargo.toml</code> with two members produces exactly 2 manifest
+          scopes</li>
+      <li>Identity comes from the crate's declared <code>[package] name</code>, not its
+          directory</li>
+      <li>Files outside every member still get a scope — total coverage holds</li>
+      <li>A malformed <code>Cargo.toml</code> falls back to directory cut without raising</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.14"
+         data-slice="3.14"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.14: Discover .NET solution projects as scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.13">Slice 3.13</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A solution file's projects become scopes.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>A solution referencing three project files produces 3 manifest scopes</li>
+      <li>Identity comes from the project's assembly name where declared, and from the project
+          filename where it is not</li>
+      <li>A project referenced by the solution but missing on disk is skipped with a warning
+          rather than raising</li>
+      <li>Files outside every project still get a scope</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.15"
+         data-slice="3.15"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.15: Discover Python, Go, CMake, and Bazel units as scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.14">Slice 3.14</a></dd>
+    <dt>Files</dt><dd><code>graphify/scopes.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>The remaining supported build systems are recognised, each contributing
+      manifest scopes with declared-name identity. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-3">story 3</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Each of a <code>pyproject.toml</code> project, a <code>go.mod</code> module, a
+          <code>CMakeLists.txt</code> target, and a Bazel package produces a manifest scope in
+          its own fixture</li>
+      <li>Identity for each comes from the declared name, not the directory name</li>
+      <li>A repo mixing two of these systems produces scopes from both without either
+          swallowing the other's files</li>
+      <li>Total file coverage holds in every case</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.16"
+         data-slice="3.16"
+         data-type="AFK"
+         data-priority="P1"
+         data-status="Complete">
+  <h3>Slice 3.16: Remove the interactive subfolder gate from the skill</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.16">Slice 1.16</a></dd>
+    <dt>Files</dt><dd><code>graphify/skill.md</code> (edit)</dd>
+    <dt>Outcome</dt><dd>The orchestration instructions describe partitioning instead of asking
+      the user to pick a subfolder, and drop the hand-written community label step. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-1">story 1</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>The skill text contains no instruction to rank subdirectories and wait for the user
+          to choose</li>
+      <li>The skill text contains no instruction to hand-write a community label mapping</li>
+      <li>The large-corpus guidance states the partition that will be produced instead of
+          advising a subfolder</li>
+      <li>The honesty rule is restated as a guarantee that no rendered graph exceeds the
+          visualisation cap</li>
+      <li>The existing skill-content tests still pass</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.17"
+         data-slice="3.17"
+         data-type="AFK"
+         data-priority="P2"
+         data-status="Complete">
+  <h3>Slice 3.17: Report partition status from the CLI</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-2.10">Slice 2.10</a></dd>
+    <dt>Files</dt><dd><code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A command lists the partition and each scope's status. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-10">story 10</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>The command lists every scope with its slug, file count, domain, and status</li>
+      <li>Counts of built, cached, pending, and failed scopes are reported and sum to the total</li>
+      <li>Running it in a directory with no <code>scopes.json</code> prints a clear message and
+          exits zero</li>
+      <li>The output is stable enough to diff between two runs with no changes</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.18"
+         data-slice="3.18"
+         data-type="AFK"
+         data-priority="P2"
+         data-status="Complete">
+  <h3>Slice 3.18: Build a single named scope on demand</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-3.17">Slice 3.17</a></dd>
+    <dt>Files</dt><dd><code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A named module can be rebuilt without touching the others. Traces
+      <a href="SPEC-scaled-partitioned-output.html#story-7">story 7</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Rebuilding one named scope updates that scope's <code>graph.json</code> and leaves
+          every other scope's artifacts byte-identical</li>
+      <li>Cross-scope edges are re-linked afterwards, so the root graph stays consistent</li>
+      <li>An unknown scope name exits non-zero with a message listing valid slugs</li>
+      <li>A previous slug of a renamed scope also resolves</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.19"
+         data-slice="3.19"
+         data-type="AFK"
+         data-priority="P2"
+         data-status="Complete">
+  <h3>Slice 3.19: Accumulate the token cost ledger across scopes</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.7">Slice 1.7</a></dd>
+    <dt>Files</dt><dd><code>graphify/cli.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd><code>cost.json</code> reports the run total and the per-scope
+      breakdown. Traces <a href="SPEC-scaled-partitioned-output.html#story-16">story 16</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>After a 3-scope run, the total equals the sum of the three per-scope figures</li>
+      <li>A resumed run adds to the previous total rather than resetting it</li>
+      <li>A code-only run with no LLM calls records zero cost and still writes the file</li>
+      <li>A failed scope's partial cost is still recorded</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.20"
+         data-slice="3.20"
+         data-type="AFK"
+         data-priority="P2"
+         data-status="Complete">
+  <h3>Slice 3.20: Add a partitioned project to the global multi-repo graph</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.11">Slice 1.11</a></dd>
+    <dt>Files</dt><dd><code>graphify/global_graph.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>A partitioned project adds and removes cleanly as one tagged unit.
+      Traces <a href="SPEC-scaled-partitioned-output.html#story-59">story 59</a>.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>Adding a partitioned project under a tag inserts its scope-level and file-level nodes
+          and its cross-scope edges</li>
+      <li>Removing that tag removes every node it added and leaves other projects' nodes intact</li>
+      <li>Re-adding an unchanged partitioned project is skipped, as it is today for a flat repo</li>
+      <li>Two partitioned projects each containing a module with the same name do not collide</li>
+    </ul></dd>
+  </dl>
+</section>
+
+<section class="slice"
+         id="slice-3.21"
+         data-slice="3.21"
+         data-type="HITL"
+         data-priority="P2"
+         data-status="Blocked">
+  <h3>Slice 3.21: Decide the opt-in domain label refinement pass</h3>
+  <dl>
+    <dt>Dependencies</dt><dd><a href="#slice-1.12">Slice 1.12</a></dd>
+    <dt>Needs from human</dt><dd>Whether an LLM pass may rename domains from their hub module
+      name (for example <code>Renderer</code>) to a conceptual name (for example
+      <code>Rendering</code>); if so, which backend and prompt, and whether it is on or off by
+      default. This is a cost and product decision. The alternative already considered and
+      rejected for Unreal is a common-path-prefix scheme, which collapses most modules to
+      <code>Runtime</code>. A curated pattern map is a third option that stays deterministic.</dd>
+    <dt>Files</dt><dd><code>graphify/domains.py</code> (edit)</dd>
+    <dt>Outcome</dt><dd>Domains carry conceptual labels when the refinement pass is enabled and
+      hub-derived labels when it is not.</dd>
+    <dt>Verify</dt>
+    <dd><ul>
+      <li>With the pass disabled, labels are exactly those produced by Slice 1.12</li>
+      <li>With the pass enabled and the backend stubbed, each domain takes the stubbed label</li>
+      <li>A label is reused from cache when the domain's member set is unchanged, so a second
+          run makes zero calls and produces identical directory names</li>
+      <li>A backend failure falls back to the hub label rather than leaving a domain unlabelled</li>
+      <li>The pass makes at most one call per domain, not one per scope</li>
+    </ul></dd>
+  </dl>
+</section>
+
+</section>
+
+<section id="critical-path">
+<h2>Critical Path</h2>
+<p>Each of these gates everything after it. A stall here stalls the plan.</p>
+<ol>
+  <li>1.1 — the partition plan data shape everything else reads</li>
+  <li>1.2 — slugs, because every output path is derived from one</li>
+  <li>1.3 — Unreal module discovery; the whole MVP is judged on this partition being the one
+      an Unreal developer would have drawn by hand</li>
+  <li>1.5 — plan persistence, without which nothing survives between steps</li>
+  <li>1.6 — scope-qualified ids; every downstream artifact inherits this error if it is wrong,
+      so it must land before any scope graph is written</li>
+  <li>1.7 — the per-scope build loop</li>
+  <li>1.8 — cards, the only cross-scope contract</li>
+  <li>1.9 and 1.10 — the two edge sources that recover cross-module coupling</li>
+  <li>1.11 — the root index graph</li>
+  <li>1.12 — domains, which every navigation surface groups by</li>
+  <li>1.13 — the entry page that makes the MVP demoable</li>
+  <li>2.6 — identity reconciliation, which gates every other over-time behaviour</li>
+  <li>2.10 — per-scope incremental, which gates the failure and status work</li>
+</ol>
+</section>
+
+<section id="parallel-work">
+<h2>Parallel Work Opportunities</h2>
+<p>Slice numbers with disjoint <code>Files</code> scopes that can run concurrently without
+  write conflicts.</p>
+<ul>
+  <li><strong>1.15 alongside 1.8 – 1.12.</strong> Labelling touches
+      <code>cluster.py</code>; cards, linking, and domains touch new modules. Note that 1.15
+      also edits <code>cli.py</code>, so it must not run alongside 1.7 or 1.16.</li>
+  <li><strong>1.4 alongside 1.5 – 1.6.</strong> Scan exclusion is in <code>detect.py</code>;
+      persistence is in <code>scopes.py</code> and id qualification is in
+      <code>build.py</code> / <code>ids.py</code>.</li>
+  <li><strong>2.3 alongside 2.6 – 2.9.</strong> God node work is in <code>analyze.py</code>;
+      identity work is in <code>scopes.py</code>.</li>
+  <li><strong>3.6 and 3.8 alongside 3.9 – 3.10.</strong> Tree, call-flow, and report are three
+      separate modules.</li>
+  <li><strong>3.12 – 3.15 are strictly sequential</strong> despite being independent features:
+      all four edit <code>scopes.py</code>. Run them one at a time. The same applies to 2.4,
+      2.6, 2.7, 2.8, and 2.9.</li>
+  <li><strong>Conflict to watch: <code>ARCHITECTURE.md</code></strong> is edited by 1.1, 1.8,
+      1.9, 1.12, and 3.4 — each adds its module's row. Never run two of those concurrently.
+      <code>tests/test_architecture_doc.py</code> imports every symbol the table names, so a
+      row naming a symbol that does not exist yet fails the suite.</li>
+  <li><strong>Conflict to watch: <code>graphify/cli.py</code></strong> is edited by 1.7, 1.15,
+      1.16, 2.8, 2.10, 2.11, 2.14, 3.17, 3.18, and 3.19. Treat it as a single-writer file
+      throughout.</li>
+</ul>
+</section>
+
+<section id="risks">
+<h2>Risks &amp; Unknowns</h2>
+<ul>
+  <li><strong>Unreal C++ is hostile to tree-sitter.</strong> <code>UCLASS()</code>,
+      <code>UFUNCTION()</code>, <code>GENERATED_BODY()</code>, and
+      <code>IMPLEMENT_MODULE</code> are macros that expand into declarations the parser never
+      sees. Symbol extraction may be materially thinner on Unreal than on the corpora graphify
+      has been benchmarked against, which would leave the symbol-join half of the linker weak.
+      Slice 1.10 exists precisely to make the coupling graph correct without depending on it —
+      if the declared-dependency edges carry the map on their own, that is a finding worth
+      recording, not a failure.</li>
+  <li><strong>Blueprints are invisible.</strong> A large share of an Unreal game's gameplay
+      logic lives in binary <code>.uasset</code> files that no extractor here reads. The map
+      will describe the C++ skeleton and silently omit the rest unless Slice 2.5 lands. Treat
+      2.5 as load-bearing for honesty, not as polish.</li>
+  <li><strong>ThirdParty is excluded with no override.</strong> Slice 1.4 drops
+      <code>ThirdParty/</code> by default because Unreal vendors entire upstream libraries
+      there and including them would swamp the partition. There is currently no flag to get it
+      back; if you want one, it should be added as its own slice rather than folded into 1.4.</li>
+  <li><strong>Scope-qualified ids are a wide blast radius.</strong> Slice 1.6 touches the
+      identifier contract that a large share of the 207 test modules assert against. Its Verify
+      explicitly requires the unpartitioned path to stay byte-identical, and it lands before any
+      scope artifact is written rather than after.</li>
+  <li><strong>The export/unresolved join is a heuristic.</strong> Unreal modules re-export a
+      great deal through shared headers, so the same symbol name being exported by several
+      modules may be the common case rather than the exception. The linker records ambiguity
+      instead of guessing; if ambiguity dominates, the symbol-join edge set will be thin and
+      Slice 1.10's declared edges become the primary signal.</li>
+  <li><strong>Domain quality is unproven.</strong> Clustering modules by coupling weight may
+      produce one giant domain around <code>Core</code> and a tail of singletons, which would
+      make the entry page no more useful than a flat module list. The oversize split already in
+      <code>cluster.py</code> may or may not be the right remedy at this level.</li>
+  <li><strong>Windows path length.</strong> The output tree grows two levels deeper, and this
+      repo already has dedicated tests for path-length and filename-cap failures. Unreal source
+      paths are long to begin with (<code>Engine/Plugins/Runtime/…/Source/…/Private/…</code>);
+      deep nesting plus long community labels is a plausible way to blow the limit.</li>
+  <li><strong>Fixture cost.</strong> Slices need a synthetic Unreal tree, not a real checkout,
+      and the partition threshold must be injectable so tests can trigger partitioning with 20
+      files rather than 500. If the threshold turns out not to be injectable cheaply, several
+      slices get slower and the suite pays for it.</li>
+  <li><strong>Unverified in the current codebase.</strong> The plan assumes
+      <code>graphify/affected.py</code> is the right home for traversal changes, that
+      <code>diagnostics.py</code> owns the health-warning gate, and that
+      <code>detect.py</code> is where scan exclusions belong. All three were inferred from
+      module names and the spec rather than read line by line; a worker should confirm before
+      editing.</li>
+</ul>
+</section>
+
+</body>
+</html>

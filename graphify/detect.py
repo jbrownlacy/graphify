@@ -866,6 +866,18 @@ _SKIP_FILES = {
 # unconditionally pruned above; only the ambiguous bare name is gated here.
 _JS_SNAPSHOT_TEST_ROOTS = frozenset({"__tests__", "__test__"})
 
+# Unreal Engine generated/vendored directories — build output, intermediates, and
+# third-party deps. Excluded only when an Unreal project is detected (.uproject or
+# .uplugin file present), so a non-Unreal tree with a directory called "Binaries"
+# is unaffected (#slice-1.4).
+_UNREAL_NOISE_DIRS = frozenset({
+    "Intermediate",       # Generated code, build intermediates
+    "Binaries",           # Compiled executables, DLLs
+    "Saved",              # Logs, screenshots, autosaves
+    "DerivedDataCache",   # DDC cache
+    "ThirdParty",         # Vendored third-party source
+})
+
 # Files a coverage tool writes into its own output dir. Any one of them is proof
 # the directory is generated: lcov (lcov.info), nyc/Istanbul (coverage-final.json,
 # clover.xml, the lcov-report/ subtree), coverage.py (coverage.xml, .coverage),
@@ -923,9 +935,49 @@ def _has_venv_markers(d: "Path") -> bool:
     return False
 
 
-def _is_noise_dir(part: str, parent: "Path | None" = None) -> bool:
-    """Return True if this directory name looks like a venv, cache, or dep dir."""
+def _is_unreal_project(root: Path) -> bool:
+    """True if *root* contains .uproject or .uplugin files (Unreal Engine project).
+
+    Unreal-specific directory exclusions (_UNREAL_NOISE_DIRS) apply only when this
+    returns True, so a non-Unreal tree with a directory called "Binaries" is
+    unaffected.
+    """
+    try:
+        # Check for .uproject files (game/application projects)
+        if next(root.glob("*.uproject"), None) is not None:
+            return True
+        # Check for .uplugin files (plugin projects)
+        if next(root.glob("*.uplugin"), None) is not None:
+            return True
+        # Also check one level deep for plugins nested in subdirectories
+        for child in root.iterdir():
+            if child.is_dir():
+                try:
+                    if next(child.glob("*.uplugin"), None) is not None:
+                        return True
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return False
+
+
+def _is_noise_dir(part: str, parent: "Path | None" = None, *, is_unreal: bool = False) -> bool:
+    """Return True if this directory name looks like a venv, cache, or dep dir.
+
+    Args:
+        part: Directory name to check
+        parent: Parent directory path (for evidence-based checks)
+        is_unreal: Whether the scan root is an Unreal Engine project
+
+    Returns:
+        True if this directory should be excluded from the scan
+    """
     if part in _SKIP_DIRS:
+        return True
+    # Unreal Engine generated/vendored directories — only when is_unreal is True,
+    # so a non-Unreal tree with a directory called "Binaries" is unaffected.
+    if is_unreal and part in _UNREAL_NOISE_DIRS:
         return True
     if part in ("env", ".env") or part.endswith("_env"):
         # Ambiguous: a real venv OR a real source dir. Prune only on actual venv
@@ -1370,6 +1422,7 @@ def ignored_predicate(
     live os.walk relies on, and it keeps the shared _is_ignored cache valid.
     """
     root = root.resolve()
+    is_unreal = _is_unreal_project(root)
     patterns = _load_graphifyignore(root, gitignore=gitignore)
     explicit_patterns = _load_graphifyignore(root, gitignore=False)
     # Only shell out to git when .gitignore actually contributes patterns beyond
@@ -1404,7 +1457,7 @@ def ignored_predicate(
         # one is excluded from the corpus regardless of ignore patterns.
         parent = root
         for part in rel_parts[:-1]:
-            if _is_noise_dir(part, parent):
+            if _is_noise_dir(part, parent, is_unreal=is_unreal):
                 return True
             parent = parent / part
         # Load ignore files along this path's own lineage — detect()'s walk
@@ -1482,6 +1535,8 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     if follow_symlinks is None:
         follow_symlinks = False
     google_workspace = google_workspace_enabled() if google_workspace is None else google_workspace
+    # Detect Unreal Engine projects so Unreal-specific noise directories are excluded
+    is_unreal = _is_unreal_project(root)
     files: dict[FileType, list[str]] = {
         FileType.CODE: [],
         FileType.DOCUMENT: [],
@@ -1614,7 +1669,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     if is_configured_out:
                         pruned_noise.append(str(child) + os.sep)
                         continue
-                    if _is_noise_dir(d, dp):
+                    if _is_noise_dir(d, dp, is_unreal=is_unreal):
                         # Record pruned-as-noise dirs so a wrongly-pruned real
                         # source dir is at least traceable in the output rather
                         # than vanishing silently (#2058).

@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spec — Scope-Partitioned Whole-Repo Mapping</title>
+<style>
+:root {
+  --bg:#fff; --fg:#1a1a1a; --muted:#5c5c5c; --line:#e2e2e2;
+  --accent:#2f5fd0; --code-bg:#f4f4f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#15171a; --fg:#e8e8ea; --muted:#a0a4ab; --line:#2c3037;
+          --accent:#8ab0ff; --code-bg:#1e2126; }
+}
+* { box-sizing:border-box; }
+body { background:var(--bg); color:var(--fg); max-width:60rem; margin:0 auto;
+  padding:2rem 1.25rem 6rem;
+  font:16px/1.65 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+h1 { font-size:1.9rem; margin:0 0 .5rem; }
+h2 { font-size:1.3rem; margin:2.5rem 0 .75rem; padding-bottom:.3rem;
+  border-bottom:1px solid var(--line); }
+h3 { font-size:1.02rem; margin:1.5rem 0 .5rem; }
+a { color:var(--accent); }
+code { background:var(--code-bg); padding:.1em .35em; border-radius:3px; font-size:.9em; }
+.meta { color:var(--muted); margin:.15rem 0; }
+li { margin:.3rem 0; }
+table { border-collapse:collapse; width:100%; margin:1rem 0; }
+th,td { border:1px solid var(--line); padding:.5rem .6rem; text-align:left; vertical-align:top; }
+th { background:var(--code-bg); }
+</style>
+</head>
+<body>
+
+<h1>Spec — Scope-Partitioned Whole-Repo Mapping</h1>
+<p class="meta">Product requirements. Context for <code>make-plan</code> and
+  <code>plan-runner</code>; never edited by the runner.</p>
+<p class="meta">Companion document: <code>docs/scaled-output-layout-rfc.md</code> holds the
+  on-disk output contract (directory tree, file schemas, size budgets). This spec holds the
+  product requirements and the module decomposition. Where the two disagree, the RFC wins on
+  file layout and this spec wins on behaviour.</p>
+
+<section id="problem-statement">
+<h2>Problem Statement</h2>
+
+<p>graphify maps a codebase into a knowledge graph, and today it does that well for a repo of a
+few thousand files. Past that it stops being a mapping tool and starts being a negotiation. A
+user who points it at the root of a large monorepo gets asked to pick a subfolder instead of
+getting a map: above 500 files or 2,000,000 words the orchestration layer halts, ranks the top
+five first-level subdirectories by file count, and waits for the user to choose one. That gate
+exists for a real reason — token cost, memory, and renderers that fall apart above a few
+thousand nodes — but it pushes the hardest part of the job back onto the person who asked for
+help. Choosing the right subfolder <em>requires the map they do not have yet</em>.</p>
+
+<p>The user who works in a large repo therefore cannot get the thing they actually want: one
+answer to &ldquo;what is in here and how does it fit together.&rdquo; They can get a dozen
+partial answers, one per subfolder, each with its own graph file, its own community numbering,
+its own wiki that overwrites the last one's, and no edges between them. Calls that cross a
+subfolder boundary — which in a monorepo is most of the interesting ones — simply vanish. The
+partial runs cannot be combined afterwards, because node IDs are derived from
+<code>{parent_dir}_{stem}</code> and are not scope-qualified, so <code>utils_index</code> from
+one package silently collides with <code>utils_index</code> from another.</p>
+
+<p>Even when a large run does complete, the results arrive in a shape nobody can consume.
+Everything lands in one flat tier: one graph, one report, one community list, one wiki index.
+Each renderer then degrades in its own lossy way at the top end. The HTML view gives up on
+node-level detail above 5,000 nodes and collapses to a community meta-graph whose nodes cannot
+be clicked through to anything, dead-ending on a printed suggestion to try a different
+exporter. The tree view truncates wide directories into a <code>(+N more)</code> leaf that
+leads nowhere. The call-flow view keeps the top 15 sections and folds the rest into an
+overflow bucket. The wiki emits one bullet per community into a single flat list — fine at 40
+communities, useless at 3,000 — and, because LLM-generated labels are not stable between runs,
+it deletes every existing article before writing, so a failed or partial run destroys the
+previous good output.</p>
+
+<p>Finally, the run is all-or-nothing and unobservable. A large extraction holds the entire
+corpus in memory across roughly fifteen sequential full-list passes with no checkpoint, so an
+interruption at hour six yields nothing at all. Nothing is written until the end, so the user
+cannot start reading the parts that are finished, and cannot tell whether the run is
+progressing or wedged. Community labelling is a manual step performed by the calling agent,
+which is tolerable for 40 communities and impossible for 3,000.</p>
+</section>
+
+<section id="solution">
+<h2>Solution</h2>
+
+<p>Run graphify once at the project root. It partitions the repo into <strong>scopes</strong>
+by reading the build system's own declarations — workspace members, solution projects, crates,
+Go modules, CMake or Bazel targets, Unreal modules — and falls back to a directory cut sized
+to a few thousand files when a corner of the tree declares nothing. Each scope is extracted,
+built, clustered, reported, and rendered as an independent unit, and its artifacts are written
+to disk the moment that scope finishes. There is no subfolder question, and no point at which
+a large repo is refused.</p>
+
+<p>The results are organised into three navigable levels rather than one flat tier.
+<strong>Domains</strong> group scopes that talk to each other, discovered by running the same
+community detection over a meta-graph whose nodes are scopes. <strong>Scopes</strong> are the
+build units. <strong>Communities</strong> are found within a scope, as today. Nodes hang off
+communities exactly as they do now. Every artifact sits under its renderer's existing cap
+<em>by construction</em> rather than by truncation: a per-scope graph view is under the 5,000
+node limit because the scope is that size, not because 40,000 nodes were thrown away.</p>
+
+<p>Each scope publishes a small <strong>card</strong> — its counts, health, god nodes, exported
+symbols, unresolved references, and coupling to other scopes. The card is the scope's public
+interface. After all scopes are built, a link phase reads only the cards, joins each scope's
+unresolved references against other scopes' exports, and records the resulting cross-scope
+edges in the root index graph. That join is what recovers the calls that used to vanish at a
+subfolder boundary, and it costs a few hundred kilobytes of card reads rather than reloading
+every scope graph.</p>
+
+<p>Cross-scope edges live only in the root index, never mirrored into scope graphs. Mirroring
+would double storage and, worse, let two scopes rebuilt at different times disagree about the
+edges they share — a consistency problem this design otherwise does not have. The price is
+paid explicitly: a scope page carries a cross-scope panel sourced from its card, per-scope
+health checks treat that scope's unresolved references as expected rather than as dangling
+edges, and any traversal run against a single scope graph states that it is bounded instead of
+implying the trail ends.</p>
+
+<p>Scopes have a stable <strong>identity</strong> separate from their content hash, so moving
+or renaming a package renames its output directory and keeps its history instead of orphaning
+the old one and building a duplicate. The old slug is retained so links people have already
+saved keep resolving.</p>
+
+<p>Existing behaviour for small repos is unchanged and byte-identical. Partitioning engages
+only above the threshold, <code>graph.json</code> never disappears or changes meaning — it
+becomes the index graph — and there remains exactly one entry point for each audience:
+<code>index.html</code> for a human, <code>wiki/index.md</code> for an agent.</p>
+</section>
+
+<section id="user-stories">
+<h2>User Stories</h2>
+<p>A LONG, numbered list of user stories. Each user story is in the format:
+  As an &lt;actor&gt;, I want a &lt;feature&gt;, so that &lt;benefit&gt;.</p>
+
+<h3>Running it at all</h3>
+<ol>
+  <li id="story-1">As an engineer new to a large monorepo, I want to run graphify once at the
+      repository root and have it map everything, so that I do not have to already understand
+      the codebase in order to choose which part of it to map.</li>
+  <li id="story-2">As an engineer running at the root, I want graphify to tell me up front how
+      it intends to partition the repo and roughly what that will cost, so that I can stop it
+      before it starts rather than after it has spent an hour.</li>
+  <li id="story-3">As an engineer running at the root, I want the partition plan to come from
+      the repo's own build declarations wherever they exist, so that the boundaries in the map
+      are the boundaries the team already recognises.</li>
+  <li id="story-4">As an engineer whose repo has an unmanaged corner with no manifest of any
+      kind, I want that corner partitioned by directory into similarly-sized units anyway, so
+      that it is mapped rather than skipped.</li>
+  <li id="story-5">As an engineer working in a repo with a small, ordinary layout, I want
+      output identical to what I get today, so that upgrading graphify does not change my
+      artifacts or break my links.</li>
+  <li id="story-6">As an engineer who wants explicit control, I want to force partitioning on
+      or off and to set the target scope size, so that I can override the automatic decision
+      when I disagree with it.</li>
+  <li id="story-7">As an engineer with a specific question, I want to build or rebuild a
+      single named scope without touching the others, so that a narrow investigation costs
+      minutes rather than hours.</li>
+  <li id="story-8">As an engineer running graphify without an API key, I want a code-only
+      whole-repo run to work end to end, so that a structural map of a large repo costs
+      nothing in tokens.</li>
+</ol>
+
+<h3>Watching it progress</h3>
+<ol start="9">
+  <li id="story-9">As an engineer watching a long run, I want each scope's artifacts written
+      as soon as that scope finishes, so that I can start reading the finished parts while the
+      rest is still building.</li>
+  <li id="story-10">As an engineer watching a long run, I want to see which scope is currently
+      building and how many are done, pending, or cached, so that I can tell progress from a
+      hang.</li>
+  <li id="story-11">As an engineer whose run was interrupted at hour six, I want the completed
+      scopes to survive and the next run to resume from where it stopped, so that an
+      interruption costs me one scope rather than the whole run.</li>
+  <li id="story-12">As an engineer whose run hit an error inside one scope, I want the other
+      scopes to finish and the failed one to be reported as failed, so that one bad file does
+      not cost me the entire map.</li>
+  <li id="story-13">As an engineer reading the output of a run in which a scope failed, I want
+      that scope's previous artifacts left in place and clearly marked as stale, so that I am
+      never silently shown old data as if it were fresh.</li>
+  <li id="story-14">As an engineer re-running graphify after editing three files, I want only
+      the scopes containing those files to rebuild, so that the incremental cost is
+      proportional to what I changed.</li>
+  <li id="story-15">As an engineer re-running graphify, I want scopes whose contents are
+      unchanged to be reported as cached rather than silently omitted, so that I can see the
+      full partition was considered.</li>
+  <li id="story-16">As an engineer paying for tokens, I want the cumulative cost ledger to
+      keep accounting across a partitioned run, so that I can see the total and the
+      per-scope breakdown.</li>
+</ol>
+
+<h3>Reading the map as a human</h3>
+<ol start="17">
+  <li id="story-17">As an engineer opening the output, I want a single obvious HTML entry
+      point showing the whole repo as a handful of domains, so that my first screen is
+      comprehensible rather than a hairball.</li>
+  <li id="story-18">As an engineer looking at the domain map, I want to click a domain and see
+      the scopes inside it, so that I can descend one level at a time.</li>
+  <li id="story-19">As an engineer looking at a domain, I want to click a scope and see its
+      node-level graph, so that drilling down eventually reaches real symbols instead of
+      dead-ending at an aggregate.</li>
+  <li id="story-20">As an engineer looking at any node-level graph, I want it to render
+      responsively because it is genuinely small, so that I am not offered a degraded
+      aggregate view of something that was too big.</li>
+  <li id="story-21">As an engineer looking at a scope's graph, I want a panel listing the
+      other scopes it depends on and depends on it, with counts, so that I can see coupling
+      that the scope-local view cannot draw.</li>
+  <li id="story-22">As an engineer looking at that coupling panel, I want each entry to link
+      to the other scope's page, so that following a dependency is one click and not a
+      filesystem hunt.</li>
+  <li id="story-23">As an engineer looking at a scope's graph, I want out-of-scope call
+      targets to be absent rather than drawn as stub nodes, so that I am not shown phantom
+      symbols that do not exist.</li>
+  <li id="story-24">As an engineer who wants to search, I want a search box on every HTML page
+      that finds a symbol anywhere in the repo and takes me to the page that owns it, so that
+      I can jump to a known name without navigating the hierarchy.</li>
+  <li id="story-25">As an engineer using the collapsible tree view, I want the whole repo in
+      one tree coloured by domain, so that I can see the physical layout and the logical
+      grouping at the same time.</li>
+  <li id="story-26">As an engineer using the tree view on a very wide directory, I want the
+      truncation marker to link to the owning scope's page, so that the tree never ends in a
+      dead leaf.</li>
+  <li id="story-27">As an engineer reading a call-flow diagram, I want one per scope covering
+      that scope properly, so that the sections I see were chosen from a set small enough that
+      nothing important was dropped into an overflow bucket.</li>
+  <li id="story-28">As an engineer reading the root report, I want it to cover domains,
+      cross-domain coupling, and repo-wide god nodes rather than every community, so that it
+      stays short enough to actually read.</li>
+  <li id="story-29">As an engineer reading a scope's report, I want the same report I get from
+      graphify today, scoped to that unit, so that a familiar artifact stays familiar.</li>
+  <li id="story-30">As an engineer following a link in output generated last month, I want it
+      to still resolve after a package was renamed, so that saved links and links in old pull
+      requests do not rot.</li>
+  <li id="story-31">As an engineer who opens the output from local disk with no server, I want
+      every page and link to work as a plain file, so that I do not need to run anything to
+      read my own map.</li>
+</ol>
+
+<h3>Reading the map as an agent</h3>
+<ol start="32">
+  <li id="story-32">As an AI agent given a repo, I want one markdown index that names the
+      domains and nothing else, so that my first read is a few hundred tokens rather than
+      three thousand bullets.</li>
+  <li id="story-33">As an AI agent crawling the wiki, I want the hierarchy expressed in the
+      directory paths, so that I can navigate domain to scope to community by reading index
+      files and never need to load a whole graph.</li>
+  <li id="story-34">As an AI agent reading a community article, I want the same bounded shape
+      as today — capped node lists, cross-links, and source files — so that any single article
+      fits comfortably in context.</li>
+  <li id="story-35">As an AI agent that has found the scope it cares about, I want that
+      scope's card to give me its exports, unresolved references, counts, and coupling in one
+      small file, so that I can decide whether to load the scope graph before paying for it.
+      </li>
+  <li id="story-36">As an AI agent answering a question about a symbol, I want the wiki page
+      for a community to link to the pages of communities it depends on, including in other
+      scopes, so that I can follow a dependency without a graph query.</li>
+  <li id="story-37">As an AI agent, I want the machine-readable index of the partition to
+      state which scopes exist, where their artifacts are, and whether each is fresh, so that
+      I never reason from stale output believing it is current.</li>
+  <li id="story-38">As an AI agent using the graph programmatically, I want the root graph file
+      to declare that it is partitioned and where the scope index lives, so that I can detect
+      the shape rather than guessing from its contents.</li>
+  <li id="story-39">As a tool integrator reading the root graph, I want it to contain files,
+      scopes, and cross-scope edges but not every symbol, so that loading the index stays cheap
+      at monorepo scale.</li>
+</ol>
+
+<h3>Trusting the map</h3>
+<ol start="40">
+  <li id="story-40">As an engineer relying on graphify's health warnings, I want a healthy
+      partitioned repo to produce no health warnings, so that the warning still means something
+      when it does appear.</li>
+  <li id="story-41">As an engineer reading per-scope diagnostics, I want references that
+      resolve in another scope to be treated as expected rather than as dangling edges, so
+      that normal cross-package calls are not reported as extraction failures.</li>
+  <li id="story-42">As an engineer reading the root diagnostics, I want references that resolve
+      nowhere in the whole repo reported once, after linking, so that genuinely broken
+      references are visible exactly once and are actionable.</li>
+  <li id="story-43">As an engineer running an impact analysis, I want it to resolve across
+      scope boundaries via the index, so that the blast radius of a change is not silently
+      truncated at a package edge.</li>
+  <li id="story-44">As an engineer running a traversal against a single scope, I want the
+      output to say that it is scope-bounded, so that I do not read a short path as a complete
+      one.</li>
+  <li id="story-45">As an engineer looking at god nodes, I want repo-wide hubs distinguished
+      from hubs that are merely central within their own scope, so that I can tell an
+      architectural chokepoint from a local one.</li>
+  <li id="story-46">As an engineer whose two packages both contain a file called
+      <code>index</code>, I want them to remain distinct nodes throughout, so that a symbol
+      from one package is never merged with an unrelated symbol from another.</li>
+  <li id="story-47">As an engineer comparing two runs, I want scope and community identifiers
+      to be stable when nothing changed, so that a diff of the output shows what actually
+      changed.</li>
+  <li id="story-48">As an engineer whose run produced a partial extraction, I want the existing
+      refusal to overwrite a good graph with a shrunken one to keep applying per scope, so
+      that a partial rebuild cannot degrade a scope that was previously complete.</li>
+  <li id="story-49">As an engineer reading community labels across thousands of communities, I
+      want them generated deterministically without an LLM by default, so that labels are
+      stable between runs and cost nothing.</li>
+  <li id="story-50">As an engineer regenerating one scope's wiki, I want only that scope's
+      wiki directory rewritten, so that a rebuild of one package cannot delete another
+      package's articles.</li>
+  <li id="story-51">As an engineer with two scopes that each contain a community called
+      &ldquo;Parser&rdquo;, I want both to be called Parser inside their own scope, so that I
+      do not read numbered suffixes that mean nothing.</li>
+</ol>
+
+<h3>Living with it over time</h3>
+<ol start="52">
+  <li id="story-52">As an engineer who moved a package to a new directory, I want its scope
+      output directory renamed and its history kept, so that a move does not read as a
+      deletion plus a brand-new package.</li>
+  <li id="story-53">As an engineer who edited files inside a package, I want that not to count
+      as a rename, so that ordinary commits do not churn my output layout.</li>
+  <li id="story-54">As an engineer who moved a package between domains, I want its wiki
+      directory to move with it in the same step, so that the wiki tree never contains the
+      same scope twice.</li>
+  <li id="story-55">As an engineer whose repo genuinely deleted a package, I want its scope
+      removed from the index and its artifacts cleaned up, so that the map does not accumulate
+      ghosts.</li>
+  <li id="story-56">As an engineer whose repo added a package, I want the next run to discover
+      it, build only it, and re-link, so that growth costs one scope's worth of work.</li>
+  <li id="story-57">As a maintainer running graphify in CI, I want a headless whole-repo run
+      with no interactive prompt at any point, so that it can be a scheduled job.</li>
+  <li id="story-58">As a maintainer running graphify in CI, I want a non-zero exit and a
+      machine-readable summary when scopes failed, so that the pipeline can fail loudly.</li>
+  <li id="story-59">As an engineer using the global multi-repo graph, I want a partitioned
+      repo to still add and remove cleanly as one tagged unit, so that the existing multi-repo
+      workflow keeps working.</li>
+  <li id="story-60">As an engineer on Windows with long paths and case-insensitive
+      filesystems, I want scope and domain directory names to stay within path limits and not
+      collide by case, so that the output is usable on my machine.</li>
+</ol>
+
+<p class="meta">This list must be extremely extensive and cover all aspects of the feature.
+  Give every story a stable <code>id="story-N"</code> so plan slices can cite it.</p>
+</section>
+
+<section id="implementation-decisions">
+<h2>Implementation Decisions</h2>
+
+<h3>New modules</h3>
+<p>Five new deep modules. Each takes plain data in and returns plain data out, so each is
+testable without a filesystem, a network, or an LLM.</p>
+
+<table>
+<tr><th>Module</th><th>Responsibility</th><th>Interface shape</th></tr>
+<tr>
+  <td><strong>Scope planning &amp; identity</strong></td>
+  <td>Turn a scanned file list into a partition plan. Detect build units from manifests;
+      fall back to a directory cut sized to a target file count; assign each scope a stable
+      identity; reconcile against the previous run's plan to distinguish renames from
+      additions and deletions; own the plan's read, write, and status transitions.</td>
+  <td>Plan a partition from a file list plus scan root plus target size. Reconcile a new plan
+      against a previous plan, returning the plan with renames resolved, previous slugs
+      accumulated, and additions and deletions marked. Load and save the plan.</td>
+</tr>
+<tr>
+  <td><strong>Scope cards</strong></td>
+  <td>Derive a scope's public interface from its built graph and analysis: counts, health,
+      god nodes, exported symbols, unresolved references, wiki location.</td>
+  <td>Graph plus analysis plus scope metadata in, card dictionary out. Never includes the full
+      node list.</td>
+</tr>
+<tr>
+  <td><strong>Cross-scope linker</strong></td>
+  <td>Join every scope's unresolved references against every other scope's exports; produce
+      cross-scope edges, per-scope coupling counts, and repo-wide god node degree; identify
+      references that resolve nowhere.</td>
+  <td>List of cards in; cross-scope edge list, updated coupling per card, global hub ranking,
+      and globally-unresolved reference list out. Pure function, no I/O.</td>
+</tr>
+<tr>
+  <td><strong>Domain clustering</strong></td>
+  <td>Build a meta-graph whose nodes are scopes and whose edges are weighted by cross-scope
+      edge counts, cluster it, and label the resulting domains.</td>
+  <td>Cross-scope edge list in, domain assignment plus labels out. Reuses the existing
+      community detection and the existing deterministic hub labeller rather than
+      reimplementing either.</td>
+</tr>
+<tr>
+  <td><strong>Search index</strong></td>
+  <td>Build the static search corpus consumed by every HTML page: symbol or community or scope
+      name, kind, owning scope, and target page.</td>
+  <td>Cards plus per-scope community summaries in, index document out; shards by domain when
+      it exceeds its size budget.</td>
+</tr>
+</table>
+
+<h3>Modified modules</h3>
+<ul>
+  <li><strong>Corpus detection.</strong> Stop treating a large corpus as a reason to ask the
+      user to narrow scope; treat it as the signal to partition. The large-corpus advisory
+      changes from &ldquo;consider running on a subfolder&rdquo; to a statement of the planned
+      partition. Enumeration must be able to yield a single scope's files without re-walking
+      or re-holding the whole corpus. Existing thresholds keep their meaning as the
+      partitioning trigger rather than as a refusal.</li>
+  <li><strong>Orchestration layer (the skill).</strong> Remove the interactive
+      pick-a-subfolder gate. Replace the unbounded semantic fan-out with a per-scope bounded
+      dispatch. Remove the hand-written community label dictionary step in favour of
+      deterministic labelling, retaining an optional refinement pass over the small number of
+      domains. Restate the honesty rule about large graph visualisation in terms of the
+      partition — the guarantee becomes that no rendered graph exceeds the cap, rather than a
+      warning that one might.</li>
+  <li><strong>Extraction.</strong> Accept and process one scope at a time, checkpointing after
+      each. Qualify node identifiers by scope so that identically-named files in different
+      build units never collide, following the prefixing approach the multi-repo global graph
+      already uses. Keep the existing parallelism controls and worker caps; they now apply
+      within a scope.</li>
+  <li><strong>Build and merge.</strong> Reuse the existing incremental merge with its
+      per-source replace and prune semantics as the per-scope rebuild mechanism. Apply the
+      existing refusal to replace a complete graph with a shrunken one at scope granularity.
+      Construct the root index graph from files, scopes, and cross-scope edges, and record in
+      its metadata that it is partitioned, where the scope index lives, and what the level
+      names are.</li>
+  <li><strong>Clustering.</strong> Communities are detected within a scope, so the existing
+      oversize-split and low-cohesion re-split passes now operate on inputs that are already
+      the right order of magnitude. Deterministic hub-based labelling becomes the default.</li>
+  <li><strong>Analysis and diagnostics.</strong> Per-scope health checks accept the scope's
+      unresolved references as expected and must not report them as dangling. Globally
+      unresolved references are reported once at the root after linking. God node reporting
+      distinguishes repo-wide hubs, computed from summed cross-scope degree during linking,
+      from scope-local hubs.</li>
+  <li><strong>Reporting.</strong> Two report shapes: a root report covering domains,
+      cross-domain coupling, and repo-wide hubs; and the existing report, scoped, per scope.
+      </li>
+  <li><strong>Wiki.</strong> Emit one crawlable tree with the hierarchy in the paths: a domain
+      index at the root, a scope index per domain, a community index per scope, and the
+      existing article shape at the leaves. Narrow the destructive pre-write cleanup from the
+      whole output directory to the single scope directory being regenerated. Make slug
+      uniqueness per-scope rather than global so that a common community name does not acquire
+      a numeric suffix. Move a scope's directory when its domain changes.</li>
+  <li><strong>HTML exporters.</strong> Add the domain-map entry page and per-domain pages.
+      Per-scope graph pages are node-level and under the cap by construction; the aggregated
+      community fallback becomes a safety net rather than the normal path at scale, and its
+      nodes gain drill-through links. Every page gets the search box backed by the static
+      index and the cross-scope coupling panel sourced from the scope's card.</li>
+  <li><strong>Tree view.</strong> Colour by domain and link the truncation marker to the
+      owning scope's page so the tree has no dead leaves.</li>
+  <li><strong>Call-flow view.</strong> One diagram per scope, written under that scope's
+      directory; the section cap now applies to a scope-sized input.</li>
+  <li><strong>Traversal and impact analysis.</strong> Resolve at file level on the root index
+      first, then fault in the scope graphs that are actually needed. A traversal confined to
+      one scope must declare itself bounded.</li>
+  <li><strong>CLI.</strong> Whole-repo partitioned run as the default at the root above the
+      threshold, with flags to force partitioning on or off, set target scope size, build or
+      rebuild a named scope, and list the partition and its statuses. Non-zero exit and a
+      machine-readable summary when scopes failed.</li>
+  <li><strong>Deduplication.</strong> Runs per scope, before linking. Its existing refusal to
+      operate across projects is unchanged; a partitioned repo is one project, and cross-scope
+      identity is resolved by the linker's export join, not by fuzzy matching.</li>
+</ul>
+
+<h3>Architectural decisions</h3>
+<ul>
+  <li><strong>Three levels, not arbitrary depth.</strong> Domain, scope, community, then
+      nodes. Deeper nesting buys nothing a human can hold and complicates every renderer.</li>
+  <li><strong>Scope boundaries come from the build system first.</strong> Directory cutting is
+      a fallback, not the primary strategy, because build units are the boundaries the team
+      already thinks in.</li>
+  <li><strong>Identity is separate from content hash.</strong> These have different
+      lifecycles and conflating them breaks rename detection outright, since a content hash
+      changes on every commit and would make every edited scope look new. Identity resolves in
+      order: the build system's declared name for the unit, which survives both moves and
+      edits and covers the common case; then path plus member-file overlap above a similarity
+      threshold, for directory-cut scopes with no manifest; then the content hash as a last
+      resort, treated as new. A matched identity with a changed slug is a rename, not a
+      rebuild: directories move, the old slug is appended to the scope's slug history, and only
+      referencing pages are regenerated. Slug history is retained so stale external links
+      resolve rather than 404.</li>
+  <li><strong>Cross-scope edges live only in the root index.</strong> Mirroring them into
+      scope graphs would double storage and let two scopes rebuilt at different times disagree
+      about shared edges. The three consequences are load-bearing requirements, not
+      nice-to-haves: the card-sourced coupling panel is the only carrier of outbound edges on
+      a scope page and no phantom stub nodes may be minted for out-of-scope targets; per-scope
+      diagnostics must treat the scope's unresolved references as expected or a healthy repo
+      lights a health warning on every scope and trains people to ignore the gate; and
+      cross-scope traversal routes through the index.</li>
+  <li><strong>The card is the only cross-scope contract.</strong> The link phase reads cards
+      and nothing else. This keeps linking cheap and keeps the number of things a scope must
+      expose small and reviewable.</li>
+  <li><strong>Deterministic labelling by default.</strong> Hub-based labels are stable, free,
+      and require no LLM, which is what makes per-scope wiki regeneration safe and diffs
+      meaningful. An optional LLM refinement pass over the small number of domains is cheap
+      and additive.</li>
+  <li><strong>Artifacts appear as they are produced.</strong> No end-of-run bulk write. This
+      is what makes progress observable and interruption survivable.</li>
+  <li><strong>One entry point per audience.</strong> A human starts at the HTML index; an
+      agent starts at the wiki index. No third front door.</li>
+  <li><strong>Every artifact under its renderer's cap by construction.</strong> Truncation
+      remains only as a safety net for pathological single scopes, and where it appears it must
+      link onward rather than dead-end.</li>
+  <li><strong>Small repos are byte-identical.</strong> Partitioning engages above the
+      threshold only; below it, nothing about the output changes. The root graph file never
+      disappears and never changes meaning — at scale it becomes the index graph.</li>
+  <li><strong>Failure is reported, not hidden.</strong> A failed scope keeps its prior
+      artifacts, is marked stale, and is named in the summary. Silent omission is the one
+      outcome that is not acceptable.</li>
+</ul>
+
+<h3>Schema and contract changes</h3>
+<ul>
+  <li><strong>Scope index (new).</strong> Versioned document recording the scan root, the
+      partition strategy and thresholds, the domain list with member scopes, and one entry per
+      scope carrying slug, identity, slug history, label, path, what discovered it, domain,
+      file count, status, content hash, and build timestamp. Status is one of pending,
+      building, built, cached, or failed.</li>
+  <li><strong>Scope card (new).</strong> Per-scope document carrying slug, label, domain,
+      source path, wiki location, counts, health metrics, god nodes, exports, unresolved
+      references, and per-peer coupling counts. Explicitly excludes the full node list.</li>
+  <li><strong>Search index (new).</strong> Flat searchable records mapping a name to its kind,
+      owning scope, and target page; shardable by domain.</li>
+  <li><strong>Root graph metadata (additive).</strong> Gains a partitioned flag, a pointer to
+      the scope index, and the level names. Existing readers that ignore unknown metadata keep
+      working.</li>
+  <li><strong>Node identifiers.</strong> Scope-qualified at monorepo scale. The existing
+      identifier normalisation contract continues to hold; qualification is a prefix, applied
+      the same way the multi-repo global graph already prefixes.</li>
+  <li><strong>Per-file manifest and cost ledger.</strong> Semantics unchanged; both now
+      accumulate across a partitioned run.</li>
+</ul>
+
+<h3>Size budgets</h3>
+<p>These are requirements, not aspirations. Exceeding one is a defect, and the fix is a
+smaller partition or a shard, not a truncation.</p>
+<table>
+<tr><th>Artifact</th><th>Budget</th></tr>
+<tr><td>Root index graph</td><td>Under 20 MB; under 5,000 visualised nodes</td></tr>
+<tr><td>Per-scope graph</td><td>Under 30 MB</td></tr>
+<tr><td>Any graph HTML page</td><td>Under 8 MB</td></tr>
+<tr><td>Search index (per shard)</td><td>Under 8 MB</td></tr>
+<tr><td>Any report</td><td>Under 100 KB</td></tr>
+<tr><td>Any wiki article</td><td>Under 20 KB</td></tr>
+</table>
+<p class="meta">Do NOT include specific file paths or code snippets. They may end up
+  being outdated very quickly.</p>
+</section>
+
+<section id="testing-decisions">
+<h2>Testing Decisions</h2>
+
+<h3>What makes a good test here</h3>
+<p>Test the contract, not the mechanism. A good test in this codebase feeds a module plain
+input and asserts on the returned data or the written artifact — never on how the module got
+there. Concretely: assert that a rename produces a moved directory and a preserved slug
+history, not that a particular similarity helper was called; assert that a healthy partitioned
+repo emits no health warning, not that a particular allowlist was consulted. Tests that assert
+on internal call sequences will need rewriting the first time the implementation is tidied,
+and are worse than no test.</p>
+
+<p>Determinism is the second requirement. Every module named below must produce identical
+output for identical input, with no LLM, no network, and no clock dependence beyond fields
+that are explicitly timestamps. Where a test needs a graph, build one from a fixture rather
+than from a live extraction. Where a test needs a repo, construct a minimal tree in a
+temporary directory — a handful of files and a manifest is enough to exercise scope discovery,
+and a large fixture buys nothing but runtime.</p>
+
+<h3>Modules to be tested</h3>
+<ul>
+  <li><strong>Scope planning and identity.</strong> The highest-risk module, because its
+      failures lose or duplicate data rather than merely looking wrong. Cover: detection for
+      each supported build system; the directory-cut fallback producing units near the target
+      size; mixed repos where some corners declare and others do not; identity derived from a
+      declared name surviving both a move and a content edit; identity for a manifest-less
+      scope matching by member overlap above the threshold and not matching below it; a rename
+      producing a moved directory, an appended slug history, and no duplicate scope; a content
+      edit <em>not</em> registering as a rename; a domain change moving the wiki directory; a
+      genuine deletion removing the scope; a genuine addition adding one; and status
+      transitions including the failed case retaining prior artifacts.</li>
+  <li><strong>Cross-scope linker.</strong> Pure and cheap to test exhaustively. Cover: an
+      unresolved reference joining to exactly one exporting scope; ambiguity when several
+      scopes export the same name; a reference resolving nowhere appearing in the globally
+      unresolved list and not as an edge; coupling counts being directional and symmetric
+      between the two cards involved; global hub degree summing across scopes and differing
+      from any scope-local ranking; and an empty or single-scope input degenerating cleanly.
+      </li>
+  <li><strong>Scope cards.</strong> Cover: every required field populated from a fixture graph;
+      the full node list absent regardless of graph size; health fields matching what the
+      existing analysis helpers report for the same graph; exports and unresolved references
+      being exactly the join keys the linker consumes; and the card remaining small for a
+      large input graph.</li>
+  <li><strong>Output layout contract.</strong> The end-to-end gate. Cover: a small repo
+      producing output byte-identical to the pre-change behaviour; a synthetic multi-package
+      repo producing the specified directory tree; every link emitted by every renderer
+      resolving to a file that exists; the root graph declaring itself partitioned; each
+      artifact within its size budget; and the entry points existing and reaching every scope
+      by following links only.</li>
+</ul>
+
+<h3>Prior art</h3>
+<p>The suite is pytest with a shared fixtures directory and roughly two hundred focused test
+modules, and the new tests should look like the existing ones rather than introducing a new
+style.</p>
+<ul>
+  <li>The clustering tests are the model for the pure-function modules: build a graph from a
+      JSON fixture, call the function, assert on the returned structure and on invariants such
+      as total coverage of the input.</li>
+  <li>The incremental, stale-prune, and merge tests are the model for the reconciliation
+      module: construct a state, mutate the inputs, re-run, and assert on what was replaced,
+      pruned, and preserved.</li>
+  <li>The build-merge shrink-guard and incomplete-build-guard tests are the model for the
+      failed-scope behaviour: assert that a degraded run is refused and the good prior state
+      survives.</li>
+  <li>The multi-repo global graph tests are the model for identifier qualification: prefix,
+      merge, prune by tag, and assert no cross-unit collision.</li>
+  <li>The wiki, wiki link parity, tree, call-flow, and export tests are the model for the
+      layout contract: generate into a temporary directory and assert on the files produced and
+      on link targets existing.</li>
+  <li>The architecture-doc test is the model for keeping documentation honest — it imports
+      every symbol the module table names, so the table cannot drift from the code. New modules
+      must be added there, and that test will fail until they are.</li>
+  <li>The path-length, filename-cap, and case-sensitivity tests are the model for the Windows
+      constraints on generated directory names.</li>
+</ul>
+</section>
+
+<section id="out-of-scope">
+<h2>Out of Scope</h2>
+<ul>
+  <li><strong>Replacing the graph store.</strong> JSON on disk remains the store. Graph
+      databases stay push-out targets only; no read path moves onto them.</li>
+  <li><strong>A server, an index service, or any runtime component.</strong> All output stays
+      static files openable from local disk. This is why search is a static index rather than
+      a query API.</li>
+  <li><strong>New extraction capability.</strong> No new languages, no improvements to symbol
+      resolution accuracy, no new semantic extractors. This work changes how results are
+      partitioned, stored, linked, and presented — not what is extracted.</li>
+  <li><strong>Improving the aggregated-community visualisation.</strong> It stops being the
+      normal path at scale, so beyond gaining drill-through links it is left alone.</li>
+  <li><strong>Cross-repo domains.</strong> Domains are discovered within one repo. The
+      multi-repo global graph continues to work as it does today, treating a partitioned repo
+      as one tagged unit; unifying the two hierarchies is separate work.</li>
+  <li><strong>Cross-project deduplication.</strong> Still refused. Cross-scope identity comes
+      from the export join, not from fuzzy matching.</li>
+  <li><strong>Semantic extraction cost reduction.</strong> Bounded per-scope dispatch replaces
+      unbounded fan-out, but the per-document cost model is unchanged and no new caching or
+      batching strategy is introduced.</li>
+  <li><strong>Retrofitting old output.</strong> No migration of an existing flat output
+      directory into the partitioned layout. A repo that crosses the threshold rebuilds.</li>
+  <li><strong>Interactive graph editing or annotation.</strong> Output remains read-only.</li>
+  <li><strong>Proving a specific very large repo.</strong> The benchmark ceiling will move as
+      a consequence of this work, but committing to a particular headline repo and node count
+      is not part of this spec.</li>
+</ul>
+</section>
+
+<section id="further-notes">
+<h2>Further Notes</h2>
+
+<h3>Machinery to reuse rather than rebuild</h3>
+<p>Most of what a partitioned build needs already exists in the codebase in a narrower form,
+and the implementation should extend those rather than write new equivalents. The incremental
+detect-and-merge path already does per-source replacement and pruning and already injects
+resolution context from the persisted graph for unchanged files — that is the per-scope rebuild
+mechanism. The multi-repo global graph already prefixes identifiers for isolation, prunes by
+tag, and keeps a manifest of per-unit hashes — that is the shard-and-merge protocol in
+miniature, and the partitioned build is the same protocol applied within one repo. The
+deduplication pass is already bounded by locality-sensitive hashing rather than being
+quadratic. The community-aggregation pattern in the HTML exporter is the right idea already;
+it just needs to become a fallback with working links. The wiki's per-community article shape
+is already correctly bounded and needs no change at the leaf. The deterministic hub labeller
+already exists and simply is not the default.</p>
+
+<h3>Ordering</h3>
+<p>Two items should land early because they unblock or de-risk others. Making deterministic
+hub labelling the default largely dissolves the non-determinism that the wiki's destructive
+pre-write cleanup exists to paper over, which makes narrowing that cleanup to a single scope
+directory a much smaller and safer change. And scope-qualified identifiers are a precondition
+for anything else being correct at monorepo scale, since without them two packages' identically
+named files merge silently and every downstream artifact inherits the error.</p>
+
+<h3>Remaining open questions</h3>
+<p>Three, each with a workable default already chosen, none blocking:</p>
+<ul>
+  <li><strong>Wiki cleanup narrowing.</strong> Default: narrow to the per-scope directory, and
+      land deterministic labelling first so the narrowing is safe.</li>
+  <li><strong>Global versus local god nodes.</strong> Default: compute repo-wide hubs from
+      summed cross-scope degree during the link phase, and label per-scope lists explicitly as
+      local. The index graph alone sees file-level degree only, so it cannot answer this on its
+      own.</li>
+  <li><strong>Domain labels.</strong> Default: hub labelling, accepting that it names a domain
+      after its most central scope and therefore yields a unit name rather than a concept. Good
+      enough for the first version, with an opt-in refinement pass over the small number of
+      domains as a cheap improvement.</li>
+</ul>
+
+<h3>Honesty requirements worth restating</h3>
+<p>Three failure modes here are worse than a crash because they produce output that looks
+correct. A scope silently omitted from the map reads as a repo that does not contain it. A
+stale artifact presented without a marker reads as current. A traversal truncated at a scope
+boundary without saying so reads as a complete answer. Each of these must be visible in the
+output itself, not only in a log the reader never sees.</p>
+</section>
+
+</body>
+</html>

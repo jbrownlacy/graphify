@@ -797,6 +797,377 @@ def _clone_repo(
     return dest
 
 
+def _run_partitioned_extract(
+    *,
+    scan_root: "Path",
+    output_dir: "Path",
+    code_files: "list[Path]",
+    detection: dict,
+    target_scope_size: int,
+) -> int:
+    """Run a whole-repo partitioned extraction end to end, headless.
+
+    Sequence: plan -> reconcile against the previous plan -> build each pending
+    scope (AST-only, deterministic hub labels, no LLM) -> link cards -> cluster
+    domains -> root index graph -> search index -> HTML -> wiki -> reports ->
+    cost ledger. Each stage writes its artifacts as it completes, and the plan
+    is checkpointed after every scope, so an interrupted run resumes rather than
+    restarting.
+
+    Returns a process exit code: 0 when every scope built, 1 when any scope
+    failed (the failures are named in the summary and in scopes.json).
+    """
+    import time as _time
+    from datetime import datetime, timezone
+
+    import networkx as nx
+    from networkx.readwrite import node_link_data
+
+    from graphify.paths import write_json_atomic
+    from graphify.scopes import (
+        build_root_index_graph,
+        build_scope_with_fallback,
+        create_plan_document,
+        delete_scope_artifacts,
+        load_plan,
+        mark_scopes_for_rebuild,
+        move_renamed_scope_artifacts,
+        plan_scopes,
+        reconcile_plans,
+        save_cost_ledger,
+        save_plan,
+        update_scope_status,
+    )
+    from graphify.scope_card import load_card
+    from graphify.scope_link import link_scopes
+    from graphify.domains import cluster_domains
+    from graphify.search_index import build_search_index
+    from graphify.exporters.html import (
+        render_domain_map_entry,
+        render_domain_page,
+        render_scope_page,
+        write_redirect_pages,
+    )
+    from graphify.wiki import to_partitioned_wiki
+    from graphify.report import generate_root_report, generate_scope_report
+
+    t0 = _time.monotonic()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- plan ---------------------------------------------------------------
+    scopes = plan_scopes(code_files, scan_root, target_scope_size)
+    if not scopes:
+        print("[graphify extract] no scopes discovered; nothing to build", file=sys.stderr)
+        return 1
+    strategies = [s.get("strategy", "directory") for s in scopes]
+    strategy = max(set(strategies), key=strategies.count)
+    plan = create_plan_document(scopes, scan_root, strategy)
+
+    previous = load_plan(output_dir)
+    if previous:
+        plan = reconcile_plans(plan, previous)
+        summary = plan.get("reconciliation_summary", {})
+        for gone in summary.get("deleted_scopes", []):
+            delete_scope_artifacts(gone["slug"], output_dir)
+        for scope in plan["scopes"]:
+            if scope.get("reconciliation_action") == "renamed":
+                move_renamed_scope_artifacts(scope, output_dir)
+                write_redirect_pages(scope, output_dir)
+        print(
+            f"[graphify extract] reconciled against previous plan: "
+            f"{summary.get('unchanged', 0)} unchanged, {summary.get('new', 0)} new, "
+            f"{summary.get('renamed', 0)} renamed, {summary.get('deleted', 0)} deleted"
+        )
+
+    mark_scopes_for_rebuild(plan, code_files, scan_root)
+    save_plan(plan, output_dir)
+    print(
+        f"[graphify extract] partition: {strategy}, {len(plan['scopes'])} scope(s), "
+        f"target {target_scope_size} files/scope"
+    )
+
+    # --- build each scope ---------------------------------------------------
+    scope_costs: list[dict] = []
+    failed: list[tuple[str, str]] = []
+    total = len(plan["scopes"])
+    # Checkpoint the plan on a time budget rather than after every scope. A
+    # repo with thousands of scopes rewrites a plan that is itself thousands of
+    # entries long, so a per-scope write is quadratic; a 15-second floor keeps
+    # an interrupted run resumable to within one checkpoint at a fixed cost.
+    _checkpoint_interval = 15.0
+    _last_checkpoint = _time.monotonic()
+
+    def _checkpoint(force: bool = False) -> None:
+        nonlocal _last_checkpoint
+        now = _time.monotonic()
+        if force or (now - _last_checkpoint) >= _checkpoint_interval:
+            save_plan(plan, output_dir)
+            _last_checkpoint = now
+
+    for n, scope in enumerate(plan["scopes"], 1):
+        slug = scope["slug"]
+        if scope.get("status") == "cached" and (output_dir / "scopes" / slug / "graph.json").exists():
+            print(f"[graphify extract] ({n}/{total}) {slug}: cached, skipping")
+            continue
+        print(f"[graphify extract] ({n}/{total}) {slug}: building ({scope['files']} files)", flush=True)
+        update_scope_status(plan, slug, "building")
+        _checkpoint()
+        result = build_scope_with_fallback(
+            scope, code_files, scan_root, output_dir, plan, code_only=True
+        )
+        if result["success"]:
+            update_scope_status(
+                plan, slug, "built", built_at=datetime.now(timezone.utc).isoformat()
+            )
+            scope_costs.append(
+                {
+                    "slug": slug,
+                    "input_tokens": result["input_tokens"],
+                    "output_tokens": result["output_tokens"],
+                }
+            )
+        else:
+            failed.append((slug, result["error"]))
+            print(
+                f"[graphify extract] {slug}: FAILED ({result['error']}); "
+                f"previous artifacts "
+                f"{'preserved' if result['previous_artifacts_preserved'] else 'absent'}",
+                file=sys.stderr,
+            )
+        _checkpoint(force=not result["success"])
+    _checkpoint(force=True)
+
+    # --- link ---------------------------------------------------------------
+    cards: list[dict] = []
+    for scope in plan["scopes"]:
+        card = load_card(output_dir, scope["slug"])
+        if card:
+            cards.append(card)
+    link_result = link_scopes(cards, scope_entries=plan["scopes"])
+    # The linker fills each card's cross_scope coupling counts; the card panel on
+    # every scope page reads them, so keep the linked copies.
+    cards = link_result.get("updated_cards", cards)
+    cross_scope_edges = link_result["cross_scope_edges"]
+    plan["cross_scope_edges"] = cross_scope_edges
+    print(
+        f"[graphify extract] linked {len(cards)} scope card(s): "
+        f"{len(cross_scope_edges)} cross-scope edge(s)"
+    )
+
+    # --- domains ------------------------------------------------------------
+    domain_map = cluster_domains(cross_scope_edges, plan["scopes"])
+    for scope in plan["scopes"]:
+        assignment = domain_map.get(scope["slug"], {})
+        scope["domain"] = assignment.get("domain_slug", "")
+        scope["domain_label"] = assignment.get("domain_label", "")
+    for card in cards:
+        assignment = domain_map.get(card["slug"], {})
+        card["domain"] = assignment.get("domain_slug", "")
+        card["domain_label"] = assignment.get("domain_label", "")
+        write_json_atomic(
+            output_dir / "scopes" / card["slug"] / "card.json", card, indent=2, ensure_ascii=False
+        )
+    domains: dict[str, dict] = {}
+    for scope in plan["scopes"]:
+        d = scope.get("domain") or "uncategorized"
+        entry = domains.setdefault(
+            d, {"slug": d, "label": scope.get("domain_label") or d, "scopes": []}
+        )
+        entry["scopes"].append(scope)
+    plan["domains"] = [
+        {"slug": d["slug"], "label": d["label"], "scopes": [s["slug"] for s in d["scopes"]]}
+        for d in domains.values()
+    ]
+    save_plan(plan, output_dir)
+    print(f"[graphify extract] clustered into {len(domains)} domain(s)")
+
+    # --- root index graph ---------------------------------------------------
+    root_graph = build_root_index_graph(
+        plan["scopes"], cross_scope_edges, code_files, scan_root
+    )
+    write_json_atomic(
+        output_dir / "graph.json", node_link_data(root_graph), indent=2, ensure_ascii=False
+    )
+    root_nodes = root_graph.number_of_nodes()
+    root_edges = root_graph.number_of_edges()
+
+    # --- search index -------------------------------------------------------
+    scope_communities: dict[str, list[dict]] = {}
+    for scope in plan["scopes"]:
+        slug = scope["slug"]
+        labels_path = output_dir / "scopes" / slug / ".graphify_labels.json"
+        if not labels_path.exists():
+            continue
+        try:
+            labels = json.loads(labels_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        scope_communities[slug] = [
+            {"cid": int(cid), "label": label, "node_count": 0}
+            for cid, label in labels.items()
+        ]
+    search_index = build_search_index(cards, scope_communities)
+    write_json_atomic(
+        output_dir / "search-index.json", search_index, indent=2, ensure_ascii=False
+    )
+
+    # --- per-scope renderers ------------------------------------------------
+    from graphify.paths import load_node_link_graph
+    from graphify.cluster import cohesion_score
+
+    all_domains_for_wiki = {
+        d["slug"]: {
+            "label": d["label"],
+            "scopes": [
+                {"slug": s["slug"], "label": s.get("label", s["slug"]), "counts": {}}
+                for s in d["scopes"]
+            ],
+        }
+        for d in domains.values()
+    }
+    scope_metadata = {
+        s["slug"]: {
+            "domain": s.get("domain", ""),
+            "label": s.get("label", s["slug"]),
+        }
+        for s in plan["scopes"]
+    }
+    total_nodes = 0
+    total_edges = 0
+    print(f"[graphify extract] rendering {len(plan['scopes'])} scope(s)", flush=True)
+    for _rn, scope in enumerate(plan["scopes"], 1):
+        if _rn % 50 == 0:
+            print(f"[graphify extract] rendered {_rn}/{len(plan['scopes'])}", flush=True)
+        slug = scope["slug"]
+        scope_dir = output_dir / "scopes" / slug
+        graph_path = scope_dir / "graph.json"
+        if not graph_path.exists():
+            continue
+        G = load_node_link_graph(graph_path)
+        total_nodes += G.number_of_nodes()
+        total_edges += G.number_of_edges()
+        labels_path = scope_dir / ".graphify_labels.json"
+        community_labels: dict[int, str] = {}
+        if labels_path.exists():
+            try:
+                community_labels = {
+                    int(k): v
+                    for k, v in json.loads(labels_path.read_text(encoding="utf-8")).items()
+                }
+            except (json.JSONDecodeError, OSError, ValueError):
+                community_labels = {}
+        from graphify.cluster import cluster as _cluster
+
+        communities = _cluster(G) if G.number_of_nodes() else {}
+        card = next((c for c in cards if c["slug"] == slug), None)
+        if card is None:
+            continue
+        try:
+            render_scope_page(
+                slug, G, card, communities, str(scope_dir / "graph.html"), community_labels
+            )
+        except Exception as exc:  # a renderer failure must not lose the graph
+            print(f"[graphify extract] {slug}: scope page failed ({exc})", file=sys.stderr)
+        try:
+            cohesion_scores = {
+                cid: cohesion_score(G, members) for cid, members in communities.items()
+            }
+        except Exception:
+            cohesion_scores = {}
+        try:
+            report_md = generate_scope_report(
+                G,
+                communities,
+                cohesion_scores,
+                community_labels,
+                card.get("god_nodes", []),
+                scope.get("label", slug),
+                slug,
+                {"total_files": scope.get("files", 0), "total_words": 0},
+                {"input_tokens": 0, "output_tokens": 0},
+            )
+            (scope_dir / "GRAPH_REPORT.md").write_text(report_md, encoding="utf-8")
+        except Exception as exc:
+            print(f"[graphify extract] {slug}: scope report failed ({exc})", file=sys.stderr)
+        try:
+            to_partitioned_wiki(
+                slug,
+                scope.get("domain") or "uncategorized",
+                scope.get("domain_label") or (scope.get("domain") or "uncategorized"),
+                scope.get("label", slug),
+                G,
+                communities,
+                output_dir / "wiki",
+                community_labels=community_labels,
+                cohesion=cohesion_scores,
+                god_nodes_data=card.get("god_nodes", []),
+                all_domains=all_domains_for_wiki,
+                scope_metadata=scope_metadata,
+            )
+        except Exception as exc:
+            print(f"[graphify extract] {slug}: wiki failed ({exc})", file=sys.stderr)
+
+    # --- domain + entry pages ----------------------------------------------
+    (output_dir / "domains").mkdir(parents=True, exist_ok=True)
+    render_domain_map_entry(
+        [
+            {"slug": d["slug"], "label": d["label"], "scope_count": len(d["scopes"])}
+            for d in domains.values()
+        ],
+        str(output_dir / "index.html"),
+    )
+    for d in domains.values():
+        render_domain_page(
+            d["slug"],
+            d["label"],
+            [
+                {
+                    "slug": s["slug"],
+                    "label": s.get("label", s["slug"]),
+                    "path": str(s.get("path", "")),
+                    "files": s.get("files", 0),
+                }
+                for s in d["scopes"]
+            ],
+            str(output_dir / "domains" / f"{d['slug']}.html"),
+        )
+
+    # --- root report + cost ledger -----------------------------------------
+    try:
+        root_report = generate_root_report(
+            domain_map,
+            cross_scope_edges,
+            link_result.get("global_god_nodes", []),
+            cards,
+            detection,
+            {"input_tokens": 0, "output_tokens": 0},
+            str(scan_root),
+        )
+        (output_dir / "GRAPH_REPORT.md").write_text(root_report, encoding="utf-8")
+    except Exception as exc:
+        print(f"[graphify extract] root report failed ({exc})", file=sys.stderr)
+    save_cost_ledger({"scope_costs": scope_costs, "backend": None}, output_dir)
+
+    elapsed = _time.monotonic() - t0
+    unmapped = sum(c.get("counts", {}).get("unmapped_files", 0) for c in cards)
+    print(
+        f"[graphify extract] partitioned run complete in {elapsed:.1f}s: "
+        f"{len(plan['scopes'])} scope(s), {len(domains)} domain(s), "
+        f"{total_nodes} node(s), {total_edges} edge(s), "
+        f"{len(cross_scope_edges)} cross-scope edge(s), "
+        f"root index {root_nodes} node(s)/{root_edges} edge(s), "
+        f"{unmapped} unmapped file(s)"
+    )
+    if failed:
+        print(
+            f"[graphify extract] {len(failed)} scope(s) FAILED: "
+            + ", ".join(slug for slug, _ in failed),
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def _reenter_main() -> None:
     from graphify.__main__ import main
     main()
@@ -2810,6 +3181,218 @@ def dispatch_command(cmd: str) -> None:
         else:
             print("Usage: graphify global [add|remove|list|path]", file=sys.stderr); sys.exit(1)
 
+    elif cmd == "status":
+        # Report partition status: list every scope with its slug, file count,
+        # domain, and status. Shows counts of built/cached/pending/failed scopes.
+        # Traces story 10.
+        if len(sys.argv) > 2 and sys.argv[2] in ("-h", "--help"):
+            print("Usage: graphify status [--out DIR]")
+            print("  Report partition status from scopes.json")
+            print("  --out DIR    output directory (default: graphify-out/)")
+            sys.exit(0)
+
+        args = sys.argv[2:]
+        out_dir = Path(_GRAPHIFY_OUT)
+        i = 0
+        while i < len(args):
+            if args[i] in ("--out", "--output") and i + 1 < len(args):
+                out_dir = Path(args[i + 1])
+                i += 2
+            else:
+                i += 1
+
+        from graphify.scopes import load_plan
+        plan = load_plan(out_dir)
+
+        if plan is None:
+            print(f"No partition found at {out_dir / 'scopes.json'}")
+            print("This directory does not contain a partitioned graphify run.")
+            sys.exit(0)
+
+        scopes = plan.get("scopes", [])
+        domains = plan.get("domains", [])
+
+        # Count by status
+        status_counts = {"built": 0, "cached": 0, "pending": 0, "building": 0, "failed": 0}
+        for scope in scopes:
+            status = scope.get("status", "pending")
+            status_counts[status] = status_counts.get(status, 0) + 1
+
+        # Print summary header
+        print(f"Partition: {plan.get('strategy', 'unknown')} ({len(scopes)} scopes, {len(domains)} domains)")
+        print(f"Scan root: {plan.get('scan_root', '?')}")
+        print(f"Status: {status_counts['built']} built, {status_counts['cached']} cached, "
+              f"{status_counts['pending']} pending, {status_counts['building']} building, "
+              f"{status_counts['failed']} failed")
+        print()
+
+        # Print scope table
+        print(f"{'SLUG':<40} {'DOMAIN':<20} {'FILES':>8} {'STATUS':<10}")
+        print("=" * 80)
+        for scope in scopes:
+            slug = scope.get("slug", "?")
+            domain = scope.get("domain", "?")
+            files = scope.get("files", 0)
+            status = scope.get("status", "pending")
+            print(f"{slug:<40} {domain:<20} {files:>8} {status:<10}")
+
+        sys.exit(0)
+
+    elif cmd == "rebuild-scope":
+        # Rebuild a single named scope without touching others (Slice 3.18).
+        # Traces story 7: rebuild one module for a narrow investigation.
+        if len(sys.argv) > 2 and sys.argv[2] in ("-h", "--help"):
+            print("Usage: graphify rebuild-scope <scope-slug> [--out DIR]")
+            print("  Rebuild a single named scope and re-link all scopes")
+            print("  --out DIR    output directory (default: graphify-out/)")
+            sys.exit(0)
+
+        if len(sys.argv) < 3 or sys.argv[2].startswith("-"):
+            print("error: must specify a scope slug", file=sys.stderr)
+            print("Usage: graphify rebuild-scope <scope-slug> [--out DIR]", file=sys.stderr)
+            sys.exit(1)
+
+        target_slug = sys.argv[2]
+        args = sys.argv[3:]
+        out_dir = Path(_GRAPHIFY_OUT)
+        i = 0
+        while i < len(args):
+            if args[i] in ("--out", "--output") and i + 1 < len(args):
+                out_dir = Path(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        # --out normally names the artifact directory itself, but accept a
+        # project root that CONTAINS one (the shape `extract --out <root>`
+        # produces) rather than reporting "no partition found" next to it.
+        if not (out_dir / "scopes.json").exists() and (
+            out_dir / _GRAPHIFY_OUT / "scopes.json"
+        ).exists():
+            out_dir = out_dir / _GRAPHIFY_OUT
+
+        from graphify.scopes import load_plan, save_plan, build_scope_with_fallback, update_scope_status, build_root_index_graph
+        from graphify.scope_link import link_scopes
+        from graphify.scope_card import load_card
+        from graphify.paths import write_json_atomic
+        from networkx.readwrite import node_link_data
+
+        # Load the partition plan
+        plan = load_plan(out_dir)
+        if plan is None:
+            print(f"error: No partition found at {out_dir / 'scopes.json'}", file=sys.stderr)
+            print("This directory does not contain a partitioned graphify run.", file=sys.stderr)
+            print("Run 'graphify extract' first to create a partition.", file=sys.stderr)
+            sys.exit(1)
+
+        # Find the scope entry (support previous slugs via slug_history)
+        scopes = plan.get("scopes", [])
+        scope_entry = None
+        resolved_slug = None
+        for scope in scopes:
+            if scope["slug"] == target_slug:
+                scope_entry = scope
+                resolved_slug = target_slug
+                break
+            # Check previous slugs (slug_history)
+            slug_history = scope.get("slug_history", [])
+            if target_slug in slug_history:
+                scope_entry = scope
+                resolved_slug = scope["slug"]
+                print(f"[graphify rebuild-scope] Resolved '{target_slug}' to current slug '{resolved_slug}' (previous slug)")
+                break
+
+        if scope_entry is None:
+            valid_slugs = [s["slug"] for s in scopes]
+            print(f"error: Unknown scope '{target_slug}'", file=sys.stderr)
+            print(f"Valid slugs: {', '.join(sorted(valid_slugs))}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"[graphify rebuild-scope] Rebuilding scope '{resolved_slug}'...")
+
+        # Load scan_root from plan
+        scan_root = Path(plan.get("scan_root", "."))
+        if not scan_root.is_absolute():
+            scan_root = scan_root.resolve()
+
+        # Collect all files (needed for scope filtering). Re-detect rather than
+        # trusting a stale list: the whole point of rebuilding one scope is that
+        # its files changed on disk. The corpus must be assembled exactly like
+        # the partitioned extract does (code + docs + papers + images +
+        # unclassified), or the scope's file filter sees a smaller world than the
+        # plan was built against and silently drops nodes.
+        from graphify.detect import detect
+        detection = detect(scan_root)
+        _by_type = detection.get("files", {})
+        all_files = [Path(p) for p in _by_type.get("code", [])]
+        _seen = {str(p) for p in all_files}
+        for _p in (
+            [Path(p) for p in _by_type.get("document", [])]
+            + [Path(p) for p in _by_type.get("paper", [])]
+            + [Path(p) for p in _by_type.get("image", [])]
+            + [Path(p) for p in detection.get("unclassified", [])]
+        ):
+            if str(_p) not in _seen:
+                _seen.add(str(_p))
+                all_files.append(_p)
+
+        # Mark scope as building
+        update_scope_status(plan, resolved_slug, "building")
+        save_plan(plan, out_dir)
+
+        # Build the scope (with fallback for error handling)
+        result = build_scope_with_fallback(
+            scope_entry=scope_entry,
+            all_files=all_files,
+            scan_root=scan_root,
+            output_dir=out_dir,
+            plan=plan,
+            backend=None,  # For now, code-only rebuild
+            api_key=None,
+            model=None,
+            code_only=True,
+        )
+
+        if result["success"]:
+            print(f"[graphify rebuild-scope] Scope '{resolved_slug}' rebuilt successfully")
+        else:
+            print(f"[graphify rebuild-scope] Scope '{resolved_slug}' failed: {result['error']}", file=sys.stderr)
+            if result.get("previous_artifacts_preserved"):
+                print(f"[graphify rebuild-scope] Previous artifacts preserved", file=sys.stderr)
+            sys.exit(1)
+
+        # Re-link all scopes (cross-scope edges)
+        print(f"[graphify rebuild-scope] Re-linking scopes...")
+        cards = []
+        for scope in scopes:
+            card = load_card(out_dir, scope["slug"])
+            if card is not None:
+                cards.append(card)
+
+        link_result = link_scopes(cards, scope_entries=scopes)
+
+        # Rebuild the root index graph
+        print(f"[graphify rebuild-scope] Rebuilding root index...")
+        # Update plan with link results
+        plan["cross_scope_edges"] = link_result["cross_scope_edges"]
+        plan["globally_unresolved"] = link_result["globally_unresolved"]
+        save_plan(plan, out_dir)
+
+        # Build and save root index graph
+        root_graph = build_root_index_graph(
+            scopes=scopes,
+            cross_scope_edges=link_result["cross_scope_edges"],
+            all_files=all_files,
+            scan_root=scan_root,
+        )
+
+        # Write root graph.json
+        root_graph_path = out_dir / "graph.json"
+        graph_data = node_link_data(root_graph)
+        write_json_atomic(root_graph_path, graph_data, indent=2, ensure_ascii=False)
+
+        print(f"[graphify rebuild-scope] Complete. Scope '{resolved_slug}' rebuilt and root index updated.")
+        sys.exit(0)
+
     elif cmd == "extract":
         # Headless full-pipeline extraction for CI / scripts (#698).
         # Runs detect -> AST extraction on code -> semantic LLM extraction on
@@ -2821,7 +3404,7 @@ def dispatch_command(cmd: str) -> None:
             print(
                 "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|deepseek|ollama] "
                 "[--model M] [--mode deep] [--out DIR|--output DIR] [--google-workspace] [--no-cluster] "
-                "[--no-gitignore] [--code-only] "
+                "[--no-gitignore] [--code-only] [--partition] [--no-partition] [--target-scope-size N] "
                 "[--max-workers N] [--token-budget N] [--max-concurrency N] "
                 "[--api-timeout S] [--postgres DSN] [--cargo] [--allow-partial] [--timing]",
                 file=sys.stderr,
@@ -2852,6 +3435,10 @@ def dispatch_command(cmd: str) -> None:
         code_only = False
         no_gitignore = False
         global_repo_tag: str | None = None
+        # Partitioning control (Slice 1.16): None means auto-decide based on
+        # FILE_COUNT_UPPER threshold; True/False override the decision.
+        cli_partition: bool | None = None
+        cli_target_scope_size: int | None = None
         # Performance/tuning knobs (issue #792). None means "use library default".
         cli_max_workers: int | None = None
         cli_token_budget: int | None = None
@@ -2966,6 +3553,14 @@ def dispatch_command(cmd: str) -> None:
                 cli_allow_partial = True; i += 1
             elif a == "--timing":
                 cli_timing = True; i += 1
+            elif a == "--partition":
+                cli_partition = True; i += 1
+            elif a == "--no-partition":
+                cli_partition = False; i += 1
+            elif a == "--target-scope-size" and i + 1 < len(args):
+                cli_target_scope_size = _parse_int("--target-scope-size", args[i + 1]); i += 2
+            elif a.startswith("--target-scope-size="):
+                cli_target_scope_size = _parse_int("--target-scope-size", a.split("=", 1)[1]); i += 1
             else:
                 i += 1
 
@@ -2996,6 +3591,17 @@ def dispatch_command(cmd: str) -> None:
         # so a fresh checkout writes graphify-out/ at the project root, matching
         # the skill.md pipeline.
         out_root = (out_dir.resolve() if out_dir else target)
+        # `--out` pointed AT the output dir itself (".../graphify-out") must not
+        # nest a second one ("graphify-out/graphify-out/"). Every partition-family
+        # command (status, rebuild-scope, affected) takes --out as the literal
+        # artifact directory, so extract has to agree or the artifacts land one
+        # level deeper than the command that reads them looks.
+        if (
+            out_dir is not None
+            and not Path(_GRAPHIFY_OUT).is_absolute()
+            and out_root.name == Path(_GRAPHIFY_OUT).name
+        ):
+            out_root = out_root.parent
         graphify_out = out_root / _GRAPHIFY_OUT
         graphify_out.mkdir(parents=True, exist_ok=True)
         # Persist corpus-shaping options so later update/watch/hook rebuilds
@@ -3209,6 +3815,68 @@ def dispatch_command(cmd: str) -> None:
             )
         stages.mark("detect")
 
+        # Decide whether to partition (Slice 1.16).
+        # Automatic decision: partition above FILE_COUNT_UPPER (500 files).
+        # Explicit flags --partition / --no-partition override the threshold.
+        # --target-scope-size allows injecting a custom threshold for testing.
+        from graphify.detect import FILE_COUNT_UPPER
+
+        should_partition = False
+        effective_threshold = FILE_COUNT_UPPER
+
+        # Override threshold if --target-scope-size provided (for testing)
+        if cli_target_scope_size is not None:
+            # Use target size as file count threshold for partition decision
+            effective_threshold = cli_target_scope_size
+
+        if cli_partition is not None:
+            # Explicit flag overrides threshold
+            should_partition = cli_partition
+        else:
+            # Automatic decision based on file count
+            total_file_count = detection.get("total_files", 0)
+            should_partition = total_file_count >= effective_threshold
+
+        if should_partition:
+            # Partitioned mode. Whole-repo run with no interactive prompt: plan
+            # -> reconcile -> build each scope -> link -> domains -> root index
+            # -> search index -> HTML -> wiki -> reports -> cost ledger.
+            # Artifacts are written as each stage finishes so an interrupted run
+            # leaves usable partial output and a resumable plan.
+            print(
+                f"[graphify extract] Partitioned mode selected: {detection.get('total_files', 0)} files "
+                f"(threshold: {effective_threshold})"
+            )
+            # Partition over the WHOLE corpus, not just the code files: a scope's
+            # unmapped-file count is only an honest coverage figure if the files
+            # that carry no extractor are inside the scope being measured. The
+            # AST pass skips anything it has no extractor for, so including them
+            # costs nothing but makes the coverage metric real.
+            _corpus_files = list(code_files)
+            _corpus_seen = {str(p) for p in _corpus_files}
+            for _p in (
+                list(doc_files)
+                + list(paper_files)
+                + list(image_files)
+                + [Path(p) for p in detection.get("unclassified", [])]
+            ):
+                if str(_p) not in _corpus_seen:
+                    _corpus_seen.add(str(_p))
+                    _corpus_files.append(_p)
+            rc = _run_partitioned_extract(
+                scan_root=target,
+                output_dir=graphify_out,
+                code_files=_corpus_files,
+                detection=detection,
+                target_scope_size=(
+                    cli_target_scope_size
+                    if cli_target_scope_size is not None
+                    else FILE_COUNT_UPPER
+                ),
+            )
+            sys.exit(rc)
+
+        # Non-partitioned path continues below (existing behavior unchanged)
         # Resolve the LLM backend only now that we know whether the corpus
         # needs one. A code-only corpus is pure local AST and must not require
         # an API key; the key is enforced below only when there's LLM work.

@@ -1,0 +1,44 @@
+
+=== 2026-08-19 [Iteration 30] ===
+Feature: Slice 3.9 - Generate the root report over domains and coupling
+Summary: Implemented generate_root_report() function in graphify/report.py that produces a high-level GRAPH_REPORT.md for partitioned repositories. The root report covers domains, cross-domain coupling, and project-wide hubs, rather than individual communities. The implementation:
+- Accepts cards (scope cards from build_card) instead of raw scope entries
+- Groups cards by domain and displays domain summaries with scope counts and node counts
+- Computes cross-domain coupling by aggregating cross-scope edges and grouping by domain pairs
+- Lists strongest couplings sorted by symbol count (default top 20)
+- Displays global god nodes with in-scope and cross-scope degree breakdown (default top 15)
+- Includes navigation hints to other artifacts (index.html, scope pages, tree view)
+- Stays under 100 KB even for 500-scope partitions via truncation
+
+Implementation details:
+- Added generate_root_report() to graphify/report.py (lines 328-544)
+- Function signature: generate_root_report(domain_map, cross_scope_edges, global_god_nodes, cards, detection_result, token_cost, root, built_at_commit, max_couplings, max_god_nodes)
+- Report structure: Corpus Check → Summary → Freshness → Domains → Cross-Domain Coupling → Global God Nodes → Navigation
+- Domain section lists up to 8 scopes per domain with truncation for larger domains
+- Cross-domain coupling filters out intra-domain edges and normalizes bidirectional pairs
+- Global god nodes show breakdown: total edges (in-scope, cross-scope)
+- All sections handle empty data gracefully (no domains, no edges, no god nodes)
+
+Tests: Created comprehensive test suite in tests/test_root_report_domains.py covering all 4 Verify requirements:
+1. test_root_report_names_every_domain_no_communities: Report names domains, not communities
+2. test_root_report_lists_strongest_cross_domain_couplings: Cross-domain couplings with counts, sorted by strength
+3. test_root_report_lists_global_god_nodes: Global god nodes with degree breakdown, sorted by global degree
+4. test_root_report_under_100kb_for_500_scopes: Size budget compliance for large repos
+
+Additional test coverage:
+- test_root_report_no_cross_domain_edges: Handles zero cross-domain edges gracefully
+- test_root_report_intra_domain_edges_not_counted: Intra-domain edges filtered from cross-domain coupling
+- test_root_report_domain_scope_truncation: Scope lists truncated beyond 8 items
+- test_root_report_includes_navigation_section: Navigation hints to other artifacts
+- test_root_report_total_nodes_and_edges_summed: Node/edge counts summed across all scopes
+
+Notes:
+- Modified graphify/report.py only (as specified in plan)
+- No changes to ARCHITECTURE.md (report.py already documented)
+- This satisfies PRD story 28: "root report covers domains, cross-domain coupling, and repo-wide hubs"
+- Backward compatible: new function, existing generate() unchanged for non-partitioned reports
+- The function is ready for integration when partitioned orchestration calls it at root level
+- Root report provides high-level overview; per-scope reports (Slice 3.10) provide community detail
+- Report format mirrors existing generate() structure but focuses on domain-level view
+
+Next person: Slice 3.10 (P1) can proceed to generate per-scope reports with community detail.

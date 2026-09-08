@@ -703,7 +703,16 @@ def _run_cli() -> None:
     # Exempt: free-text commands (user string may contain these tokens), and
     # "install"/"uninstall" which have their own per-subcommand help handlers.
     _FREE_TEXT_CMDS = {"query", "explain", "path", "save-result", "install", "uninstall"}
-    if cmd not in _FREE_TEXT_CMDS and any(a in {"-h", "--help", "-?"} for a in sys.argv[2:]):
+    # Commands whose handler prints its own usage, but only when the help flag
+    # leads. "rebuild-scope <slug> --help" is still the #821 hazard -- a slug has
+    # already been accepted by then -- so the guard below must still catch it.
+    _OWN_HELP_CMDS = {"rebuild-scope"}
+    _leads_with_help = len(sys.argv) > 2 and sys.argv[2] in {"-h", "--help", "-?"}
+    if (
+        cmd not in _FREE_TEXT_CMDS
+        and not (cmd in _OWN_HELP_CMDS and _leads_with_help)
+        and any(a in {"-h", "--help", "-?"} for a in sys.argv[2:])
+    ):
         print(f"Run 'graphify --help' for full usage.")
         return
 

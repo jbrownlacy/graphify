@@ -1,0 +1,69 @@
+=== 2026-08-19 [Iteration 28] ===
+Feature: Slice 3.5 - Add search to every generated HTML page
+Summary: Implemented global search functionality across all HTML pages (index.html, domain pages, and scope pages). Added _search_control_html() helper function that generates a self-contained search component with inline styles and JavaScript. The search control loads search-index.json and provides real-time filtering with results showing name, kind (symbol/community/scope), and owning scope. All pages now reference the search index with correct relative paths and work offline with no external dependencies.
+
+Implementation details:
+- Added _search_control_html(search_index_path) function to graphify/exporters/html.py
+- Generates complete search UI with input box, dropdown results panel, and click-to-navigate
+- Inline CSS styling matches the existing dark theme (#0f0f1a background)
+- Client-side JavaScript performs case-insensitive substring matching
+- Results limited to 50 matches for performance
+- Each result shows: name (bold), kind badge (colored by type), scope slug
+- Kind badges: symbol (blue), community (brown), scope (green)
+- Click handler navigates to target_page from search record
+- Handles missing index gracefully with .catch() and console warning
+- Closes results dropdown when clicking outside
+- All search code is inline (no external dependencies)
+
+Integration into pages:
+1. render_domain_map_entry (index.html):
+   - Added search control after header, before domain cards grid
+   - References "search-index.json" (same directory)
+   - Adjusted header margin to accommodate search box
+
+2. render_domain_page (domains/<slug>.html):
+   - Added search control after header/breadcrumb, before scopes grid
+   - References "../search-index.json" (one level up)
+   - Adjusted header margin for consistent spacing
+
+3. render_scope_page (scopes/<slug>/graph.html):
+   - Enhanced existing sidebar search to also load global index
+   - References "../../search-index.json" (two levels up from scope dir)
+   - When local graph search has no results, shows global search results
+   - Global results prefixed with "Global Results:" label
+   - Results include kind and scope_slug for context
+   - Click handler navigates to ../../<target_page>
+   - Preserves existing node-level search functionality
+
+Tests: Created comprehensive test suite in tests/test_html_search_integration.py covering all 4 Verify requirements:
+1. test_index_html_references_search_index: Verifies index.html references search-index.json
+2. test_domain_page_references_search_index: Verifies domain pages reference ../search-index.json
+3. test_scope_page_references_search_index: Verifies scope pages reference ../../search-index.json
+4. test_all_target_pages_exist: Verifies every target_page in index exists on disk
+5. test_pages_offline_capable: Verifies no http:// or https:// in src/href/fetch
+6. test_empty_index_renders_pages: Verifies pages render when index missing
+7. test_search_functionality_gracefully_handles_missing_index: Verifies .catch() error handling
+8. test_search_results_link_to_correct_pages: Verifies navigation uses target_page
+9. test_domain_page_search_has_correct_relative_path: Verifies ../search-index.json path
+10. test_scope_page_search_has_correct_relative_path: Verifies ../../search-index.json path
+11. test_search_box_styling_present: Verifies CSS styles included
+
+Notes:
+- Modified graphify/exporters/html.py only (as specified in plan)
+- No changes to ARCHITECTURE.md (exporters/html.py already documented)
+- This satisfies PRD story 24: "search box on every HTML page that finds a symbol anywhere and takes me to the page that owns it"
+- Backward compatible: search control is additive, existing pages still render
+- Offline-capable: all JavaScript and CSS are inline, fetch() to relative paths only
+- Search index loading is asynchronous and non-blocking
+- Missing index logs warning but doesn't break page rendering
+- Scope pages retain existing node-level search and add global search as fallback
+- Search results are limited to 50 to prevent UI slowdown on broad queries
+- Results are sorted by the index's natural order (kind, scope_slug, name)
+
+Relative path strategy:
+- index.html at root → search-index.json
+- domains/<slug>.html → ../search-index.json
+- scopes/<slug>/graph.html → ../../search-index.json
+This ensures all pages can load the index from their respective locations.
+
+Next person: Slice 3.6 (P1) can proceed to colour the whole-project tree by domain. All P1 slices through 3.5 are now complete.

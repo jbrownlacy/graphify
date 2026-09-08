@@ -61,8 +61,20 @@ def _common_root(paths: List[str]) -> str:
     return str(Path(*common)) if common else ""
 
 
-def _make_truncation_leaf(extra: int) -> Dict[str, Any]:
-    return {"name": f"(+{extra} more)", "total_count": extra, "children": []}
+def _make_truncation_leaf(extra: int, scope_slug: Optional[str] = None) -> Dict[str, Any]:
+    """Create a truncation marker leaf node.
+
+    When scope_slug is provided, the leaf includes a link to that scope's page,
+    preventing dead-end navigation (Slice 3.7, story 26).
+    """
+    leaf: Dict[str, Any] = {
+        "name": f"(+{extra} more)",
+        "total_count": extra,
+        "children": []
+    }
+    if scope_slug:
+        leaf["link"] = f"scopes/{scope_slug}/graph.html"
+    return leaf
 
 
 def build_tree(
@@ -71,12 +83,22 @@ def build_tree(
     root: Optional[str] = None,
     max_children: int = DEFAULT_MAX_CHILDREN,
     project_label: Optional[str] = None,
+    domain_map: Optional[Dict[str, str]] = None,
+    scope_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Build a ``{name, total_count, children}`` hierarchy.
 
     Each leaf is either a code symbol (class / top-level function) or
     a synthetic "(+N more)" placeholder for truncated wide directories.
     Each interior node carries ``total_count = sum of leaf counts``.
+
+    When ``domain_map`` is provided (for partitioned repos), it maps file
+    paths to domain names, and each node carries a ``domain`` field used
+    for coloring in the rendered tree.
+
+    When ``scope_map`` is provided (for partitioned repos), it maps file
+    paths to scope slugs. Truncation markers then include links to the
+    owning scope's page, preventing dead-end navigation (Slice 3.7, story 26).
 
     Raises ``ValueError`` when an explicit ``root`` matches none of the
     graph's ``source_file`` paths — every file would silently attach flat
@@ -104,15 +126,21 @@ def build_tree(
     }
     dir_index[str(root_path)] = root_node
 
-    def _ensure_dir(abs_path: Path) -> Dict[str, Any]:
+    def _ensure_dir(abs_path: Path, domain: Optional[str] = None) -> Dict[str, Any]:
         key = str(abs_path)
         if key in dir_index:
-            return dir_index[key]
+            existing = dir_index[key]
+            # If we have a domain for this dir and it's not set yet, set it
+            if domain and "domain" not in existing:
+                existing["domain"] = domain
+            return existing
         if abs_path == abs_path.parent:
             return root_node
-        parent = (_ensure_dir(abs_path.parent)
+        parent = (_ensure_dir(abs_path.parent, domain)
                   if abs_path.parent != abs_path else root_node)
-        node = {"name": abs_path.name, "total_count": 0, "children": []}
+        node: Dict[str, Any] = {"name": abs_path.name, "total_count": 0, "children": []}
+        if domain:
+            node["domain"] = domain
         dir_index[key] = node
         parent["children"].append(node)
         return node
@@ -126,7 +154,18 @@ def build_tree(
             matched_files += 1
         except ValueError:
             parent_path = root_path
-        parent_dir = _ensure_dir(parent_path)
+
+        # Determine domain for this file if domain_map is provided
+        file_domain: Optional[str] = None
+        if domain_map:
+            # Try exact match first, then try normalized paths
+            file_domain = domain_map.get(src_file)
+            if not file_domain:
+                # Try with forward slashes
+                normalized = src_file.replace("\\", "/")
+                file_domain = domain_map.get(normalized)
+
+        parent_dir = _ensure_dir(parent_path, file_domain)
 
         # File node — children are the symbols.
         sym_children: List[Dict[str, Any]] = []
@@ -138,11 +177,14 @@ def build_tree(
                 from graphify.build import _is_file_node_label
                 if _is_file_node_label(label, src_file):
                     continue
-            sym_children.append({
+            sym_child: Dict[str, Any] = {
                 "name": label,
                 "total_count": 1,
                 "children": [],
-            })
+            }
+            if file_domain:
+                sym_child["domain"] = file_domain
+            sym_children.append(sym_child)
         # Sort: code symbols first by name, then anything else.
         sym_children.sort(key=lambda c: (
             c["name"].startswith("_"),
@@ -150,14 +192,24 @@ def build_tree(
         ))
         if len(sym_children) > max_children:
             extra = len(sym_children) - max_children
+            # Determine owning scope for this file's symbols
+            file_scope_slug: Optional[str] = None
+            if scope_map:
+                file_scope_slug = scope_map.get(src_file)
+                if not file_scope_slug:
+                    # Try normalized path
+                    normalized = src_file.replace("\\", "/")
+                    file_scope_slug = scope_map.get(normalized)
             sym_children = sym_children[:max_children] + [
-                _make_truncation_leaf(extra),
+                _make_truncation_leaf(extra, file_scope_slug),
             ]
-        file_node = {
+        file_node: Dict[str, Any] = {
             "name": src_path.name,
             "total_count": len(sym_children) or 1,
             "children": sym_children,
         }
+        if file_domain:
+            file_node["domain"] = file_domain
         parent_dir["children"].append(file_node)
 
     # An explicit --root that matches NOTHING would silently flatten the whole
@@ -171,22 +223,56 @@ def build_tree(
             f"(source_file paths are stored repo-relative, e.g. {sample!r})"
         )
 
+    # Build a directory-to-scope mapping by finding the most common scope
+    # among each directory's files (for truncation link targets).
+    dir_to_scope: Dict[str, str] = {}
+    if scope_map:
+        for src_file in by_file.keys():
+            file_scope = scope_map.get(src_file)
+            if not file_scope:
+                # Try normalized path
+                normalized = src_file.replace("\\", "/")
+                file_scope = scope_map.get(normalized)
+            if file_scope:
+                src_path = Path(src_file)
+                try:
+                    rel = src_path.relative_to(root_path)
+                    parent_path = (root_path / rel).parent
+                    dir_key = str(parent_path)
+                    # Simple heuristic: first scope seen for this dir wins
+                    # (in a well-partitioned repo, one dir typically belongs to one scope)
+                    if dir_key not in dir_to_scope:
+                        dir_to_scope[dir_key] = file_scope
+                except ValueError:
+                    pass
+
     # Sort each dir's children + propagate total_count up.
-    def _finalise(d: Dict[str, Any]) -> int:
+    def _finalise(d: Dict[str, Any], dir_path: str) -> int:
         kids = d.get("children") or []
         kids.sort(key=lambda c: (
             0 if (c.get("children") and len(c["children"]) > 0) else 1,
             c["name"].lower(),
         ))
+
+        # Apply directory truncation if needed (Slice 3.7, story 26)
+        if len(kids) > max_children:
+            extra = len(kids) - max_children
+            # Use the scope associated with this directory
+            dir_scope_slug = dir_to_scope.get(dir_path)
+            kids = kids[:max_children] + [_make_truncation_leaf(extra, dir_scope_slug)]
+            d["children"] = kids
+
         if not kids:
             return d.get("total_count") or 1
         n = 0
         for c in kids:
-            n += _finalise(c)
+            # Reconstruct child path for recursive call
+            child_path = str(Path(dir_path) / c["name"]) if c.get("children") else dir_path
+            n += _finalise(c, child_path)
         d["total_count"] = n or 1
         return d["total_count"]
 
-    _finalise(root_node)
+    _finalise(root_node, str(root_path))
     return root_node
 
 
@@ -234,6 +320,33 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     button:active {{
       background: #004085;
     }}
+    .legend {{
+      margin: 15px 24px;
+      padding: 15px;
+      background: #fff;
+      border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+      border: 1px solid #ddd;
+    }}
+    .legend h3 {{
+      margin: 0 0 10px 0;
+      font-size: 1rem;
+      color: #1e3a56;
+    }}
+    .legend-item {{
+      display: inline-block;
+      margin: 5px 15px 5px 0;
+      font-size: 0.9rem;
+    }}
+    .legend-color {{
+      display: inline-block;
+      width: 16px;
+      height: 16px;
+      border-radius: 3px;
+      margin-right: 6px;
+      vertical-align: middle;
+      border: 1px solid #666;
+    }}
     #tree-container {{
       width: calc(100vw - 48px); /* Adjust for body margin/padding */
       height: 85vh;
@@ -275,6 +388,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button onclick="collapseAll()">Collapse All</button>
     <button onclick="resetView()">Reset View</button>
   </div>
+  <div id="legend-container" class="legend" style="display: none;">
+    <h3>Domains</h3>
+    <div id="legend-items"></div>
+  </div>
   <div id="tree-container">
     <svg id="tree-svg" width="{svg_width}" height="{svg_height}"></svg>
   </div>
@@ -285,7 +402,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function transformData(jsonData) {{
         // Helper function to recursively build the children structure
-        function processNode(node, parentL1StageName) {{
+        function processNode(node, parentL1StageName, parentDomain) {{
             let displayName = node.name;
             // Append total_count if it exists and is not already in the name
             if (node.total_count !== undefined) {{
@@ -296,6 +413,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             const newNode = {{ name: displayName }};
 
+            // Propagate domain information
+            const nodeDomain = node.domain || parentDomain;
+            if (nodeDomain) {{
+                newNode.domain = nodeDomain;
+            }}
+
             if (parentL1StageName === "Root") {{
                  newNode.originalStageName = node.name;
             }} else {{
@@ -304,7 +427,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             if (node.children && node.children.length > 0) {{
                 const stageNameToPass = (parentL1StageName === "Root") ? node.name : parentL1StageName;
-                newNode.children = node.children.map(child => processNode(child, stageNameToPass));
+                newNode.children = node.children.map(child => processNode(child, stageNameToPass, nodeDomain));
             }}
 
             return newNode;
@@ -318,11 +441,22 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         return {{
             name: rootDisplayName,
             originalStageName: "Root",
-            children: (jsonData.children || []).map(child => processNode(child, "Root"))
+            children: (jsonData.children || []).map(child => processNode(child, "Root", null))
         }};
     }}
 
     const treeData = transformData(initialJsonData);
+
+    // Collect all unique domains from the tree
+    const domains = new Set();
+    function collectDomains(node) {{
+        if (node.domain) domains.add(node.domain);
+        if (node.children) {{
+            node.children.forEach(collectDomains);
+        }}
+    }}
+    collectDomains(initialJsonData);
+    const domainList = Array.from(domains).sort();
 
     // Auto-populated phaseColors: every depth-1 child of the root gets
     // a stable colour from a bigger palette so all top-level dirs are
@@ -337,12 +471,35 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       ["#2E86C1","#1B4F72","#A9CCE3"], ["#28B463","#196F3D","#A9DFBF"],
       ["#AF7AC5","#6C3483","#D2B4DE"],
     ];
+
+    // Build domain colors
+    const domainColors = {{}};
+    domainList.forEach((domain, i) => {{
+      const pal = PALETTE[i % PALETTE.length];
+      domainColors[domain] = {{ fill: pal[0], stroke: pal[1], collapsedFill: pal[2] }};
+    }});
+
+    // Build phaseColors for backward compatibility (top-level dirs)
     const phaseColors = {{ "Root": {{ fill: "#4A4A4A", stroke: "#333333", collapsedFill: "#6C757D" }},
                           "Default": {{ fill: "#BDC3C7", stroke: "#95A5A6", collapsedFill: "#ECF0F1" }} }};
     (initialJsonData.children || []).forEach((c, i) => {{
       const pal = PALETTE[i % PALETTE.length];
       phaseColors[c.name] = {{ fill: pal[0], stroke: pal[1], collapsedFill: pal[2] }};
     }});
+
+    // Build and show legend if we have domains
+    if (domainList.length > 0) {{
+      const legendContainer = document.getElementById('legend-container');
+      const legendItems = document.getElementById('legend-items');
+      domainList.forEach(domain => {{
+        const color = domainColors[domain].fill;
+        const item = document.createElement('span');
+        item.className = 'legend-item';
+        item.innerHTML = `<span class="legend-color" style="background-color: ${{color}}"></span>${{domain}}`;
+        legendItems.appendChild(item);
+      }});
+      legendContainer.style.display = 'block';
+    }}
 
     const levelSpecificPalettes = {{
       0: {{ fill: "#4A4A4A", stroke: "#333333", collapsedFill: "#6C757D" }},
@@ -403,8 +560,18 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       const nodeEnter = node.enter().append('g')
         .attr('class', d => "node" + (d.children || d._children ? " node--internal" : " node--leaf") + (d._children ? " _children" : ""))
         .attr('transform', d => `translate(${{source.y0}},${{source.x0}})`)
-        .on('click', (event, d) => {{ if (d.children) {{ d._children = d.children; d.children = null; }} else if (d._children) {{ d.children = d._children; d._children = null; }} updateTree(d); }})
-        .style('cursor', d => (d.children || d._children) ? 'pointer' : 'default');
+        .on('click', (event, d) => {{
+            // If this node has a link (e.g., truncation marker), navigate to it
+            if (d.data.link) {{
+                window.location.href = d.data.link;
+                return;
+            }}
+            // Otherwise, toggle collapse/expand
+            if (d.children) {{ d._children = d.children; d.children = null; }}
+            else if (d._children) {{ d.children = d._children; d._children = null; }}
+            updateTree(d);
+        }})
+        .style('cursor', d => d.data.link ? 'pointer' : ((d.children || d._children) ? 'pointer' : 'default'));
 
       nodeEnter.append('circle').attr('r', 1e-6);
 
@@ -423,7 +590,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       nodeUpdate.select('circle').attr('r', 8.5)
         .style('fill', d => {{
             let palette;
-            if (d.depth === 0) {{
+            // Use domain-based coloring when available, fall back to depth-based
+            if (d.data.domain && domainColors[d.data.domain]) {{
+                palette = domainColors[d.data.domain];
+            }} else if (d.depth === 0) {{
                 palette = levelSpecificPalettes[0];
             }} else if (d.depth === 1) {{
                 palette = phaseColors[d.data.originalStageName] || phaseColors.Default;
@@ -436,7 +606,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         }})
         .style('stroke', d => {{
             let palette;
-            if (d.depth === 0) {{
+            // Use domain-based coloring when available, fall back to depth-based
+            if (d.data.domain && domainColors[d.data.domain]) {{
+                palette = domainColors[d.data.domain];
+            }} else if (d.depth === 0) {{
                 palette = levelSpecificPalettes[0];
             }} else if (d.depth === 1) {{
                 palette = phaseColors[d.data.originalStageName] || phaseColors.Default;
@@ -458,6 +631,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         .style('stroke', d => {{
             const sourceNode = d.parent;
             if (!sourceNode) return phaseColors.Default.stroke;
+            // Use domain-based coloring when available, fall back to depth-based
+            if (sourceNode.data.domain && domainColors[sourceNode.data.domain]) {{
+                return domainColors[sourceNode.data.domain].stroke;
+            }}
             const l1AncestorName = sourceNode.data.originalStageName;
             const colorPalette = phaseColors[l1AncestorName] || phaseColors.Default;
             return colorPalette.stroke;
@@ -587,6 +764,8 @@ def write_tree_html(
     root: Optional[str] = None,
     max_children: int = DEFAULT_MAX_CHILDREN,
     project_label: Optional[str] = None,
+    domain_map: Optional[Dict[str, str]] = None,
+    scope_map: Optional[Dict[str, str]] = None,
     # kept for CLI compatibility with the older signature; ignored now
     top_k_edges: int = 0,
 ) -> Path:
@@ -594,7 +773,8 @@ def write_tree_html(
     check_graph_file_size_cap(graph_path)
     graph = json.loads(graph_path.read_text(encoding="utf-8"))
     tree = build_tree(graph, root=root, max_children=max_children,
-                      project_label=project_label)
+                      project_label=project_label, domain_map=domain_map,
+                      scope_map=scope_map)
     title = f"{tree['name']} — graphify tree viewer"
     header = f"{tree['name']} — Knowledge Graph"
     html = emit_html(tree, title=title, header=header)

@@ -29,7 +29,7 @@ import sys
 import unicodedata
 from pathlib import Path
 import networkx as nx
-from .ids import make_id, normalize_id as _normalize_id
+from .ids import make_id, normalize_id as _normalize_id, qualify_id
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
 from .validate import validate_extraction
@@ -1898,6 +1898,104 @@ def build_merge(
     return G
 
 
+def check_scope_shrink(
+    new_graph: nx.Graph,
+    previous_graph_path: Path,
+    current_scope_files: list[Path] | list[str],
+    previous_scope_files: list[Path] | list[str] | None = None,
+) -> None:
+    """Check if a scope rebuild would inappropriately shrink the graph.
+
+    Applies the #479 shrink guard at scope granularity: refuse to replace a
+    complete scope graph with a shrunken one unless file deletions explain the
+    node loss. This prevents silent data loss from failed extractions.
+
+    Args:
+        new_graph: The newly built graph for this scope
+        previous_graph_path: Path to the existing scope graph.json
+        current_scope_files: Files that are currently in this scope
+        previous_scope_files: Files that were in this scope previously (optional)
+            If None, will be inferred from the previous graph's source_file attributes
+
+    Raises:
+        ValueError: If the new graph would inappropriately shrink the previous one
+    """
+    # No previous graph means first build - always OK
+    if not previous_graph_path.exists():
+        return
+
+    # Load the previous graph
+    try:
+        from .paths import load_node_link_graph
+        prev_graph = load_node_link_graph(previous_graph_path)
+    except Exception:
+        # If we can't read the previous graph (corrupt, malformed, etc.),
+        # be conservative and refuse the write. A legitimate shrink can
+        # proceed with a manual deletion of the corrupt file.
+        raise ValueError(
+            f"graphify: cannot verify shrink safety - previous graph at "
+            f"{previous_graph_path} is corrupt or unreadable. Delete it "
+            f"manually if you intend to rebuild this scope."
+        )
+
+    prev_node_count = prev_graph.number_of_nodes()
+    new_node_count = new_graph.number_of_nodes()
+
+    # No shrink or growth? Nothing to check
+    if new_node_count >= prev_node_count:
+        return
+
+    # Infer previous scope files if not provided
+    if previous_scope_files is None:
+        previous_scope_files = set()
+        for _, data in prev_graph.nodes(data=True):
+            sf = data.get("source_file")
+            if sf:
+                previous_scope_files.add(sf)
+        previous_scope_files = sorted(previous_scope_files)
+
+    # Normalize both file lists to sets of strings for comparison
+    def _norm_files(files):
+        return {str(Path(f)) for f in files}
+
+    current_files_set = _norm_files(current_scope_files)
+    prev_files_set = _norm_files(previous_scope_files)
+
+    # Check if files were deleted
+    deleted_files = prev_files_set - current_files_set
+    deleted_ratio = len(deleted_files) / len(prev_files_set) if prev_files_set else 0
+
+    # Calculate the node shrink ratio
+    shrink_ratio = (prev_node_count - new_node_count) / prev_node_count
+
+    # If the node count dropped significantly (>20%) but no files were deleted,
+    # or if the shrink is much larger than the file deletion would explain,
+    # refuse the write
+    SHRINK_THRESHOLD = 0.20  # 20% node loss
+    if new_node_count == 0 and prev_node_count > 0:
+        # Complete loss of all nodes is suspicious unless ALL files deleted
+        if len(current_files_set) > 0:
+            raise ValueError(
+                f"graphify: scope shrink guard refused - graph would drop from "
+                f"{prev_node_count} to 0 nodes with {len(current_files_set)} "
+                f"files still present. This suggests a failed extraction, not a "
+                f"legitimate deletion. (#479 at scope granularity)"
+            )
+    elif shrink_ratio > SHRINK_THRESHOLD:
+        # Significant shrink - check if file deletions explain it
+        # Allow some slack: if 30% of files deleted, allow up to 50% node loss
+        max_acceptable_shrink = deleted_ratio * 1.67  # generous multiplier
+        if shrink_ratio > max_acceptable_shrink:
+            raise ValueError(
+                f"graphify: scope shrink guard refused - graph would drop from "
+                f"{prev_node_count} to {new_node_count} nodes ({shrink_ratio:.1%} loss) "
+                f"but only {len(deleted_files)} of {len(prev_files_set)} files were "
+                f"deleted ({deleted_ratio:.1%}). This suggests a failed extraction "
+                f"rather than legitimate deletions. (#479 at scope granularity)\n"
+                f"To force the write, delete the previous graph manually."
+            )
+
+
 def prefix_graph_for_global(G: nx.Graph, repo_tag: str) -> nx.Graph:
     """Return a copy of G with all node IDs prefixed with repo_tag::.
 
@@ -1974,3 +2072,71 @@ def prune_repo_from_graph(G: nx.Graph, repo_tag: str) -> int:
     to_remove = [n for n, d in G.nodes(data=True) if d.get("repo") == repo_tag]
     G.remove_nodes_from(to_remove)
     return len(to_remove)
+
+
+def qualify_graph_by_scope(G: nx.Graph, scope_slug: str) -> nx.Graph:
+    """Return a copy of G with all node IDs prefixed with scope_slug::.
+
+    Follows the same pattern as :func:`prefix_graph_for_global` but for
+    monorepo-internal scope isolation. Labels are preserved unchanged (for
+    display). A ``local_id`` attribute is added to each node so the original ID
+    can be recovered. Edges and their directional attributes (``_src``/``_tgt``)
+    are rewritten to match the new qualified IDs. The ``scope`` attribute is set
+    on every node.
+
+    Idempotent: qualifying an already-qualified graph with the same slug returns
+    a graph with IDs unchanged.
+
+    Args:
+        G: The graph to qualify. Not modified.
+        scope_slug: The scope slug to use as a prefix.
+
+    Returns:
+        A new graph with all node IDs prefixed with ``scope_slug::``.
+
+    Examples:
+        A graph with nodes ``["module_cpp", "types_h"]`` and scope slug
+        ``"renderer"`` produces qualified IDs ``["renderer::module_cpp",
+        "renderer::types_h"]``. Edges connecting these nodes are rewritten to use
+        the qualified endpoints.
+    """
+    if not scope_slug:
+        return G.copy()
+
+    relabel = {n: qualify_id(n, scope_slug) for n in G.nodes}
+    H = nx.relabel_nodes(G, relabel, copy=True)
+
+    for node, data in H.nodes(data=True):
+        data["scope"] = scope_slug
+        # local_id is the unqualified portion; if the node was already qualified
+        # this recovers the original local id, otherwise it's the original node id
+        if "::" in node:
+            data.setdefault("local_id", node.split("::", 1)[1])
+        else:
+            data.setdefault("local_id", node)
+
+    # Rewrite directional edge endpoint markers (_src/_tgt)
+    for u, v, data in H.edges(data=True):
+        if "_src" in data and data["_src"] in relabel:
+            data["_src"] = relabel[data["_src"]]
+        if "_tgt" in data and data["_tgt"] in relabel:
+            data["_tgt"] = relabel[data["_tgt"]]
+
+    # Rewrite hyperedge member IDs (same pattern as prefix_graph_for_global)
+    hyperedges = H.graph.get("hyperedges")
+    if isinstance(hyperedges, list):
+        rewritten = []
+        for he in hyperedges:
+            if isinstance(he, dict):
+                he = dict(he)
+                if isinstance(he.get("nodes"), list):
+                    he["nodes"] = [
+                        relabel.get(m, m) if _hashable(m) else m
+                        for m in he["nodes"]
+                    ]
+                if he.get("id"):
+                    he["id"] = qualify_id(he["id"], scope_slug)
+            rewritten.append(he)
+        H.graph["hyperedges"] = rewritten
+
+    return H

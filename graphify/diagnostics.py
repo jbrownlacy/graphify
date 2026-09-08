@@ -160,13 +160,37 @@ def diagnose_extraction(
     root: str | Path | None = None,
     max_examples: int = 5,
     extract_path: str | Path | None = None,
+    expected_unresolved_refs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Summarize same-endpoint edge-collapse risk for one JSON graph/extraction dict."""
+    """Summarize same-endpoint edge-collapse risk for one JSON graph/extraction dict.
+
+    Args:
+        extraction: The extraction dict with nodes and edges
+        directed: Whether to analyze as directed graph
+        root: Root path for normalization
+        max_examples: Maximum number of examples to include in output
+        extract_path: Path to the extractor source for suppression site scanning
+        expected_unresolved_refs: List of symbol labels that are expected to be
+            unresolved (cross-scope references in partitioned builds). Edges
+            targeting these symbols are not counted as dangling_endpoint_edges.
+    """
     from graphify.build import build_from_json
 
     node_ids = _node_ids(extraction)
     raw_edges = _edge_list(extraction)
     canonical_edges = [_canonical_edge(edge) for edge in raw_edges]
+
+    # Build a set of expected unresolved target labels for fast lookup
+    expected_refs_set: set[str] = set(expected_unresolved_refs or [])
+
+    # Build a mapping from node ID to label for quick lookups
+    node_id_to_label: dict[str, str] = {}
+    for node in extraction.get("nodes", []):
+        if isinstance(node, dict) and "id" in node:
+            node_id = str(node["id"])
+            label = node.get("label", "")
+            if label:
+                node_id_to_label[node_id] = label
 
     # Code-typed semantic nodes the extractor could not verify against the source
     # it read (#1949): likely-inferred (or hallucinated) symbols surfaced from a
@@ -187,6 +211,17 @@ def diagnose_extraction(
     self_loop_edges = 0
     valid_candidate_edges = 0
 
+    # Helper to check if a node ID's label matches an expected unresolved ref
+    def _is_expected_unresolved(node_id: str) -> bool:
+        """Check if a node ID represents an expected cross-scope reference.
+
+        Looks up the node's label and checks if it's in expected_refs_set.
+        """
+        if not expected_refs_set:
+            return False
+        label = node_id_to_label.get(node_id, "")
+        return label in expected_refs_set
+
     for edge in canonical_edges:
         if edge["_invalid"]:
             non_object_edges += 1
@@ -197,7 +232,9 @@ def diagnose_extraction(
             missing_endpoint_edges += 1
             continue
         if source not in node_ids or target not in node_ids:
-            dangling_endpoint_edges += 1
+            # Don't count as dangling if the target is an expected cross-scope reference
+            if not _is_expected_unresolved(target):
+                dangling_endpoint_edges += 1
             continue
         if source == target:
             self_loop_edges += 1
@@ -302,11 +339,21 @@ def diagnose_file(
     root: str | Path | None = None,
     max_examples: int = 5,
     extract_path: str | Path | None = None,
+    expected_unresolved_refs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Diagnose a graph/extraction JSON file without mutating it.
 
     When `directed` is None, the JSON's "directed" flag is honored. Raw
     extraction JSON that has no "directed" flag defaults to directed analysis.
+
+    Args:
+        path: Path to the graph/extraction JSON file
+        directed: Override for directed analysis (None honors JSON's flag)
+        root: Root path for normalization
+        max_examples: Maximum number of examples in output
+        extract_path: Path to extractor source for suppression site scanning
+        expected_unresolved_refs: List of symbol labels that are expected to be
+            unresolved (cross-scope references in partitioned builds)
     """
     data = _read_json_file(path)
     if directed is None:
@@ -321,6 +368,7 @@ def diagnose_file(
         root=root,
         max_examples=max_examples,
         extract_path=extract_path,
+        expected_unresolved_refs=expected_unresolved_refs,
     )
     summary["input_path"] = str(path)
     summary["effective_directed"] = effective_directed
@@ -403,4 +451,61 @@ def format_diagnostic_report(summary: dict[str, Any]) -> str:
     lines.append(
         "note: normal graph.json is post-build; raw producer loss must be measured earlier."
     )
+    return "\n".join(lines)
+
+
+def format_globally_unresolved_report(
+    globally_unresolved: list[dict[str, Any]],
+    *,
+    max_symbols: int = 50,
+) -> str:
+    """Format a report of symbols that resolve nowhere in the whole project.
+
+    This report is generated once at the root after linking all scopes, showing
+    references that are truly broken (not resolved in any scope).
+
+    Args:
+        globally_unresolved: List of dicts with keys:
+            - symbol: The unresolved symbol name
+            - scopes_needing: List of scope slugs that reference this symbol
+        max_symbols: Maximum number of symbols to include in the report
+
+    Returns:
+        Formatted report string, or empty string if no unresolved symbols.
+    """
+    if not globally_unresolved:
+        return ""
+
+    lines = [
+        "",
+        "## Globally Unresolved References",
+        "",
+        "The following symbols are referenced but not defined in any scope:",
+        "",
+    ]
+
+    # Sort by number of scopes needing (most referenced first), then by symbol name
+    sorted_unresolved = sorted(
+        globally_unresolved,
+        key=lambda x: (-len(x.get("scopes_needing", [])), x.get("symbol", "")),
+    )
+
+    for entry in sorted_unresolved[:max_symbols]:
+        symbol = entry.get("symbol", "<unknown>")
+        scopes = entry.get("scopes_needing", [])
+        scope_count = len(scopes)
+
+        if scope_count == 1:
+            lines.append(f"- `{symbol}` (referenced by scope: {scopes[0]})")
+        else:
+            scope_list = ", ".join(scopes[:5])
+            if scope_count > 5:
+                scope_list += f", ... ({scope_count - 5} more)"
+            lines.append(f"- `{symbol}` (referenced by {scope_count} scopes: {scope_list})")
+
+    if len(sorted_unresolved) > max_symbols:
+        remaining = len(sorted_unresolved) - max_symbols
+        lines.append("")
+        lines.append(f"... and {remaining} more unresolved symbols (truncated for brevity)")
+
     return "\n".join(lines)

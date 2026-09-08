@@ -1646,6 +1646,66 @@ def write_callflow_html(
 
     # Load data
     nodes, edges, hyperedges, meta = load_graph(paths["graph"])
+
+    # Check if this is a partitioned graph
+    is_partitioned = meta.get("partitioned", False)
+
+    if is_partitioned:
+        # Partitioned mode: generate one callflow per scope
+        graphify_out_dir = paths["graphify_out"]
+        scopes_json_path = graphify_out_dir / "scopes.json"
+
+        if not scopes_json_path.exists():
+            raise FileNotFoundError(
+                f"Partitioned graph but scopes.json not found: {scopes_json_path}"
+            )
+
+        scopes_data = read_json(scopes_json_path, default={})
+        scopes = scopes_data.get("scopes", [])
+
+        if verbose:
+            print(f"Generating callflows for {len(scopes)} scopes...")
+
+        generated_count = 0
+        for scope in scopes:
+            slug = scope.get("slug")
+            if not slug:
+                continue
+
+            scope_dir = graphify_out_dir / "scopes" / slug
+            scope_graph_path = scope_dir / "graph.json"
+
+            if not scope_graph_path.exists():
+                if verbose:
+                    print(f"  Skipping {slug}: graph.json not found")
+                continue
+
+            # Recursively call write_callflow_html for this scope
+            try:
+                write_callflow_html(
+                    graphify_out=scope_dir,
+                    output=scope_dir / "callflow.html",
+                    lang=args.lang,
+                    max_sections=args.max_sections,
+                    diagram_scale=args.diagram_scale,
+                    max_diagram_nodes=args.max_diagram_nodes,
+                    max_diagram_edges=args.max_diagram_edges,
+                    verbose=False,
+                )
+                generated_count += 1
+                if verbose:
+                    print(f"  ✓ {slug}/callflow.html")
+            except (ValueError, FileNotFoundError) as e:
+                if verbose:
+                    print(f"  Skipping {slug}: {e}")
+
+        if verbose:
+            print(f"Generated {generated_count} callflow HTML files under scopes/")
+
+        # Return the graphify-out directory
+        return graphify_out_dir
+
+    # Non-partitioned mode: continue with existing behavior
     labels = load_labels(paths["labels"])
     lang = detect_lang(args.lang, nodes, labels)
     if paths["sections"]:

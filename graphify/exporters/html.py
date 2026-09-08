@@ -12,6 +12,193 @@ from graphify.security import sanitize_label
 
 MAX_NODES_FOR_VIZ = 5_000
 
+def _search_control_html(search_index_path: str) -> str:
+    """Generate HTML/CSS/JS for a standalone search control.
+
+    Args:
+        search_index_path: Relative path from the page to search-index.json
+
+    Returns:
+        HTML string containing inline styles and script for search functionality.
+        Works offline with no external dependencies.
+    """
+    return f"""
+<div id="search-container">
+  <input type="text" id="search-box" placeholder="Search symbols, scopes, communities..." />
+  <div id="search-results"></div>
+</div>
+
+<style>
+  #search-container {{
+    max-width: 600px;
+    margin: 0 auto 2rem;
+    position: relative;
+  }}
+  #search-box {{
+    width: 100%;
+    background: #1a1a2e;
+    border: 1px solid #3a3a5e;
+    color: #e0e0e0;
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 14px;
+    outline: none;
+    font-family: inherit;
+  }}
+  #search-box:focus {{
+    border-color: #4E79A7;
+  }}
+  #search-results {{
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    background: #1a1a2e;
+    border: 1px solid #3a3a5e;
+    border-top: none;
+    border-radius: 0 0 6px 6px;
+    max-height: 400px;
+    overflow-y: auto;
+    display: none;
+    z-index: 1000;
+    margin-top: -1px;
+  }}
+  #search-results.visible {{
+    display: block;
+  }}
+  .search-result-item {{
+    padding: 8px 14px;
+    cursor: pointer;
+    border-bottom: 1px solid #2a2a4e;
+    transition: background 0.1s ease;
+  }}
+  .search-result-item:last-child {{
+    border-bottom: none;
+  }}
+  .search-result-item:hover {{
+    background: #2a2a4e;
+  }}
+  .search-result-name {{
+    color: #e0e0e0;
+    font-weight: 500;
+    margin-bottom: 2px;
+  }}
+  .search-result-meta {{
+    color: #888;
+    font-size: 12px;
+  }}
+  .search-result-kind {{
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    margin-right: 6px;
+    font-weight: 500;
+  }}
+  .search-result-kind.symbol {{
+    background: #4E79A7;
+    color: #fff;
+  }}
+  .search-result-kind.community {{
+    background: #A76E4E;
+    color: #fff;
+  }}
+  .search-result-kind.scope {{
+    background: #4EA77E;
+    color: #fff;
+  }}
+  .search-no-results {{
+    padding: 14px;
+    color: #888;
+    text-align: center;
+    font-size: 13px;
+  }}
+</style>
+
+<script>
+(function() {{
+  const searchBox = document.getElementById('search-box');
+  const searchResults = document.getElementById('search-results');
+  let searchIndex = null;
+
+  // Load search index
+  fetch('{search_index_path}')
+    .then(resp => resp.json())
+    .then(data => {{
+      searchIndex = data;
+    }})
+    .catch(err => {{
+      console.warn('Search index not available:', err);
+    }});
+
+  // Search function
+  function performSearch(query) {{
+    if (!searchIndex || !query.trim()) {{
+      searchResults.innerHTML = '';
+      searchResults.classList.remove('visible');
+      return;
+    }}
+
+    const q = query.toLowerCase();
+    const matches = searchIndex.records
+      .filter(r => r.name.toLowerCase().includes(q))
+      .slice(0, 50); // Limit to 50 results
+
+    if (matches.length === 0) {{
+      searchResults.innerHTML = '<div class="search-no-results">No results found</div>';
+      searchResults.classList.add('visible');
+      return;
+    }}
+
+    searchResults.innerHTML = matches.map(r => `
+      <div class="search-result-item" data-url="${{r.target_page}}">
+        <div class="search-result-name">${{escapeHtml(r.name)}}</div>
+        <div class="search-result-meta">
+          <span class="search-result-kind ${{r.kind}}">${{r.kind}}</span>
+          <span>${{escapeHtml(r.scope_slug)}}</span>
+        </div>
+      </div>
+    `).join('');
+
+    searchResults.classList.add('visible');
+
+    // Add click handlers
+    searchResults.querySelectorAll('.search-result-item').forEach(item => {{
+      item.addEventListener('click', () => {{
+        window.location.href = item.dataset.url;
+      }});
+    }});
+  }}
+
+  function escapeHtml(text) {{
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  }}
+
+  // Event listeners
+  searchBox.addEventListener('input', (e) => {{
+    performSearch(e.target.value);
+  }});
+
+  // Close results when clicking outside
+  document.addEventListener('click', (e) => {{
+    if (!searchBox.contains(e.target) && !searchResults.contains(e.target)) {{
+      searchResults.classList.remove('visible');
+    }}
+  }});
+
+  // Prevent closing when clicking inside search box
+  searchBox.addEventListener('click', (e) => {{
+    e.stopPropagation();
+    if (searchBox.value.trim()) {{
+      performSearch(searchBox.value);
+    }}
+  }});
+}})();
+</script>
+"""
+
 def _viz_node_limit() -> int:
     """Return the effective viz node limit, honoring GRAPHIFY_VIZ_NODE_LIMIT env var.
 
@@ -627,3 +814,572 @@ def to_html(
 </html>"""
 
     Path(output_path).write_text(html, encoding="utf-8")  # nosec
+
+
+def render_domain_map_entry(
+    domains: list[dict],
+    output_path: str,
+) -> None:
+    """Generate the domain-map entry page (index.html) for a partitioned run.
+
+    Shows the project as a handful of domains with links down into each one.
+    Traces PRD story 17 (single entry point showing whole repo as domains) and
+    story 18 (click a domain and see scopes inside it).
+
+    Args:
+        domains: List of domain dicts, each with:
+            - slug: filesystem-safe identifier
+            - label: human-readable name
+            - scope_count: number of scopes in this domain
+        output_path: Absolute path to index.html to write
+
+    The function creates a simple HTML page with:
+    - One card per domain linking to domains/<slug>.html
+    - Offline-capable (no http:// or https:// resources)
+    - Works with any number of domains (including 1)
+    """
+    from pathlib import Path as _Path
+
+    # Build domain cards HTML
+    domain_cards_html = ""
+    for domain in domains:
+        slug = domain["slug"]
+        label = _html.escape(domain["label"])
+        scope_count = domain.get("scope_count", 0)
+
+        # Each card links to domains/<slug>.html
+        domain_cards_html += f"""
+    <div class="domain-card">
+      <h2><a href="domains/{_html.escape(slug)}.html">{label}</a></h2>
+      <p class="scope-count">{scope_count} scope{'s' if scope_count != 1 else ''}</p>
+    </div>"""
+
+    # Build the complete HTML document
+    search_control = _search_control_html("search-index.json")
+    html_content = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Domain Map</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      background: #0f0f1a;
+      color: #e0e0e0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 2rem;
+      min-height: 100vh;
+    }}
+    .header {{
+      max-width: 1200px;
+      margin: 0 auto 1rem;
+      text-align: center;
+    }}
+    .header h1 {{
+      font-size: 2.5rem;
+      color: #ffffff;
+      margin-bottom: 0.5rem;
+    }}
+    .header p {{
+      color: #aaa;
+      font-size: 1.1rem;
+    }}
+    .domains-grid {{
+      max-width: 1200px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+      gap: 1.5rem;
+    }}
+    .domain-card {{
+      background: #1a1a2e;
+      border: 1px solid #2a2a4e;
+      border-radius: 8px;
+      padding: 1.5rem;
+      transition: all 0.2s ease;
+    }}
+    .domain-card:hover {{
+      border-color: #4E79A7;
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba(78, 121, 167, 0.2);
+    }}
+    .domain-card h2 {{
+      font-size: 1.3rem;
+      margin-bottom: 0.5rem;
+    }}
+    .domain-card a {{
+      color: #4E79A7;
+      text-decoration: none;
+    }}
+    .domain-card a:hover {{
+      color: #6E9AC7;
+      text-decoration: underline;
+    }}
+    .scope-count {{
+      color: #888;
+      font-size: 0.9rem;
+    }}
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Domain Map</h1>
+    <p>Navigate your codebase by logical domains</p>
+  </div>
+  {search_control}
+  <div class="domains-grid">
+    {domain_cards_html}
+  </div>
+</body>
+</html>"""
+
+    # Write to disk
+    _Path(output_path).write_text(html_content, encoding="utf-8")  # nosec
+
+
+def render_domain_page(
+    domain_slug: str,
+    domain_label: str,
+    scopes: list[dict],
+    output_path: str,
+) -> None:
+    """Generate a domain detail page showing scopes within this domain.
+
+    Args:
+        domain_slug: Filesystem-safe domain identifier
+        domain_label: Human-readable domain name
+        scopes: List of scope dicts in this domain, each with:
+            - slug: filesystem-safe scope identifier
+            - label: human-readable scope name
+            - path: relative path from scan root
+            - files: file count
+        output_path: Absolute path to domains/<slug>.html to write
+
+    Traces PRD story 18 (click domain and see scopes inside) and story 19
+    (click scope and see its node-level graph).
+    """
+    from pathlib import Path as _Path
+
+    # Build scope cards HTML
+    scope_cards_html = ""
+    for scope in scopes:
+        slug = scope["slug"]
+        label = _html.escape(scope.get("label", slug))
+        path = _html.escape(scope.get("path", ""))
+        files = scope.get("files", 0)
+
+        # Each card links to ../scopes/<slug>/graph.html
+        scope_cards_html += f"""
+    <div class="scope-card">
+      <h3><a href="../scopes/{_html.escape(slug)}/graph.html">{label}</a></h3>
+      <p class="scope-path">{path}</p>
+      <p class="scope-stats">{files} file{'s' if files != 1 else ''}</p>
+    </div>"""
+
+    # Build the complete HTML document
+    search_control = _search_control_html("../search-index.json")
+    html_content = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{_html.escape(domain_label)}</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      background: #0f0f1a;
+      color: #e0e0e0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 2rem;
+      min-height: 100vh;
+    }}
+    .header {{
+      max-width: 1200px;
+      margin: 0 auto 1rem;
+    }}
+    .breadcrumb {{
+      font-size: 0.9rem;
+      color: #888;
+      margin-bottom: 1rem;
+    }}
+    .breadcrumb a {{
+      color: #4E79A7;
+      text-decoration: none;
+    }}
+    .breadcrumb a:hover {{
+      text-decoration: underline;
+    }}
+    .header h1 {{
+      font-size: 2.5rem;
+      color: #ffffff;
+      margin-bottom: 0.5rem;
+    }}
+    .scopes-grid {{
+      max-width: 1200px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+      gap: 1.5rem;
+    }}
+    .scope-card {{
+      background: #1a1a2e;
+      border: 1px solid #2a2a4e;
+      border-radius: 8px;
+      padding: 1.5rem;
+      transition: all 0.2s ease;
+    }}
+    .scope-card:hover {{
+      border-color: #4E79A7;
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba(78, 121, 167, 0.2);
+    }}
+    .scope-card h3 {{
+      font-size: 1.2rem;
+      margin-bottom: 0.5rem;
+    }}
+    .scope-card a {{
+      color: #4E79A7;
+      text-decoration: none;
+    }}
+    .scope-card a:hover {{
+      color: #6E9AC7;
+      text-decoration: underline;
+    }}
+    .scope-path {{
+      color: #999;
+      font-size: 0.85rem;
+      margin-bottom: 0.3rem;
+      font-family: 'Courier New', monospace;
+    }}
+    .scope-stats {{
+      color: #888;
+      font-size: 0.85rem;
+    }}
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="breadcrumb">
+      <a href="../index.html">Domains</a> / {_html.escape(domain_label)}
+    </div>
+    <h1>{_html.escape(domain_label)}</h1>
+  </div>
+  {search_control}
+  <div class="scopes-grid">
+    {scope_cards_html}
+  </div>
+</body>
+</html>"""
+
+    # Write to disk
+    _Path(output_path).write_text(html_content, encoding="utf-8")  # nosec
+
+
+def render_scope_page(
+    scope_slug: str,
+    scope_graph: nx.Graph,
+    scope_card: dict,
+    communities: dict[int, list[str]],
+    output_path: str,
+    community_labels: dict[int, str] | None = None,
+) -> None:
+    """Render a scope's graph page with its cross-scope coupling panel.
+
+    Generates scopes/<slug>/graph.html showing node-level detail plus a panel
+    listing peer modules sourced from card.json's cross_scope field.
+
+    Traces PRD stories 21 (coupling panel with counts), 22 (panel entries link to
+    peer scope pages), and 23 (out-of-scope call targets produce no stub nodes).
+
+    Args:
+        scope_slug: Filesystem-safe scope identifier
+        scope_graph: The scope's NetworkX graph (with qualified node IDs)
+        scope_card: The scope's card dict (from build_card) with cross_scope field
+        communities: Community assignments {cid: [node_id, ...]}
+        output_path: Absolute path to scopes/<slug>/graph.html to write
+        community_labels: Optional community labels {cid: "Label"}
+
+    The function generates:
+    - Node-level graph visualization (not community aggregates) for scopes under MAX_NODES_FOR_VIZ
+    - Cross-scope coupling panel showing peer scopes with in/out edge counts
+    - Each coupling panel entry links to ../../scopes/<peer_slug>/graph.html
+    - Panel states "No cross-scope coupling" when cross_scope is empty
+    - No stub nodes for out-of-scope targets (they're filtered out during build)
+    """
+    from pathlib import Path as _Path
+
+    # Build cross-scope coupling panel HTML
+    cross_scope = scope_card.get("cross_scope", {})
+    coupling_html = ""
+
+    if cross_scope:
+        # Sort peers by total coupling (in + out) descending
+        peers_sorted = sorted(
+            cross_scope.items(),
+            key=lambda p: p[1].get("in", 0) + p[1].get("out", 0),
+            reverse=True
+        )
+
+        for peer_slug, counts in peers_sorted:
+            in_count = counts.get("in", 0)
+            out_count = counts.get("out", 0)
+            peer_label = _html.escape(counts.get("label", peer_slug))
+
+            coupling_html += f"""
+        <div class="coupling-item">
+          <a href="../../scopes/{_html.escape(peer_slug)}/graph.html">{peer_label}</a>
+          <div class="coupling-counts">
+            <span class="count-out" title="References from this scope to {peer_label}">{out_count} out</span>
+            <span class="count-in" title="References from {peer_label} to this scope">{in_count} in</span>
+          </div>
+        </div>"""
+    else:
+        coupling_html = """
+        <p class="coupling-empty">No cross-scope coupling</p>"""
+
+    # Build unmapped files panel HTML
+    counts = scope_card.get("counts", {})
+    unmapped_count = counts.get("unmapped_files", 0)
+    unmapped_by_ext = counts.get("unmapped_by_ext", {})
+    unmapped_html = ""
+
+    if unmapped_count > 0:
+        # Show breakdown by extension
+        ext_items = []
+        for ext, count in unmapped_by_ext.items():
+            ext_items.append(f'<div class="unmapped-ext">{_html.escape(ext)}: <span class="unmapped-count">{count}</span></div>')
+
+        unmapped_html = f"""
+    <div id="unmapped-panel">
+      <h3>Unmapped Files</h3>
+      <p class="unmapped-note">{unmapped_count} file{"s" if unmapped_count != 1 else ""} in this scope cannot be extracted (binary formats, unsupported extensions).</p>
+      <div id="unmapped-breakdown">
+        {''.join(ext_items)}
+      </div>
+    </div>"""
+
+    # Use the existing to_html function to render the graph visualization
+    # This ensures we get the standard vis.js graph with all the features
+    # We'll render to a temporary location and extract/modify the HTML content
+    import tempfile
+    temp_dir = _Path(tempfile.mkdtemp())
+    temp_html = temp_dir / "temp_graph.html"
+
+    try:
+        # Render the graph using the existing to_html function
+        to_html(
+            scope_graph,
+            communities,
+            str(temp_html),
+            community_labels=community_labels,
+            node_limit=_viz_node_limit(),
+        )
+
+        # Read the generated HTML
+        temp_content = temp_html.read_text(encoding="utf-8")
+
+        # Build the coupling panel HTML
+        coupling_panel_html = f"""
+    <div id="coupling-panel">
+      <h3>Cross-Scope Coupling</h3>
+      <div id="coupling-list">
+        {coupling_html}
+      </div>
+    </div>"""
+
+        # Build panels HTML (coupling + unmapped if present)
+        panels_html = coupling_panel_html
+        if unmapped_html:
+            panels_html += unmapped_html
+
+        # Inject panels between info-panel and legend-wrap
+        if '<div id="legend-wrap">' in temp_content:
+            modified_content = temp_content.replace(
+                '<div id="legend-wrap">',
+                panels_html + '\n  <div id="legend-wrap">'
+            )
+        else:
+            # Fallback: use the original content unchanged
+            modified_content = temp_content
+
+        # Add global search functionality by injecting search index loading into existing search
+        # The existing search box searches within the current graph's nodes
+        # We'll enhance it to also search the global index and provide navigation links
+        search_index_script = """
+  <script>
+  // Load global search index for cross-scope navigation
+  (function() {
+    let globalSearchIndex = null;
+    fetch('../../search-index.json')
+      .then(resp => resp.json())
+      .then(data => { globalSearchIndex = data; })
+      .catch(err => { console.warn('Global search index not available:', err); });
+
+    // Enhance the existing search to show global results when no local matches
+    const originalSearch = document.getElementById('search');
+    if (originalSearch) {
+      const searchResults = document.getElementById('search-results');
+      let searchTimeout = null;
+
+      originalSearch.addEventListener('input', function(e) {
+        clearTimeout(searchTimeout);
+        const query = e.target.value.toLowerCase().trim();
+
+        // Only add global results if no local nodes match and we have a query
+        searchTimeout = setTimeout(() => {
+          if (query && globalSearchIndex && searchResults) {
+            // Check if there are local results
+            const hasLocalResults = searchResults.children.length > 0;
+
+            // If no local results, show global search results
+            if (!hasLocalResults) {
+              const matches = globalSearchIndex.records
+                .filter(r => r.name.toLowerCase().includes(query))
+                .slice(0, 20);
+
+              if (matches.length > 0) {
+                searchResults.style.display = 'block';
+                searchResults.innerHTML = '<div style="padding: 4px 6px; color: #888; font-size: 11px; border-bottom: 1px solid #2a2a4e;">Global Results:</div>' +
+                  matches.map(r => `
+                    <div class="search-item" style="cursor: pointer;" onclick="window.location.href='../../' + '${r.target_page}'">
+                      ${escapeHtml(r.name)} <span style="color: #888; font-size: 10px;">(${r.kind} in ${escapeHtml(r.scope_slug)})</span>
+                    </div>
+                  `).join('');
+              }
+            }
+          }
+        }, 150);
+      });
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.textContent = text;
+      return div.innerHTML;
+    }
+  })();
+  </script>
+"""
+        # Inject the search index script before </body>
+        if '</body>' in modified_content:
+            modified_content = modified_content.replace('</body>', search_index_script + '\n</body>')
+        else:
+            modified_content += search_index_script
+
+        # Add CSS for coupling panel and unmapped panel
+        coupling_styles = """
+  #coupling-panel { padding: 14px; border-bottom: 1px solid #2a2a4e; max-height: 200px; overflow-y: auto; }
+  #coupling-panel h3 { font-size: 13px; color: #aaa; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+  #coupling-list { display: flex; flex-direction: column; gap: 6px; }
+  .coupling-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; border-radius: 4px; background: #0f0f1a; border: 1px solid #2a2a4e; }
+  .coupling-item:hover { border-color: #4E79A7; background: #1a1a2e; }
+  .coupling-item a { color: #4E79A7; text-decoration: none; font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .coupling-item a:hover { color: #6E9AC7; text-decoration: underline; }
+  .coupling-counts { display: flex; gap: 8px; font-size: 11px; }
+  .count-out { color: #f59e0b; }
+  .count-in { color: #22c55e; }
+  .coupling-empty { color: #555; font-style: italic; font-size: 12px; margin: 0; }
+  #unmapped-panel { padding: 14px; border-bottom: 1px solid #2a2a4e; background: #0a0a12; }
+  #unmapped-panel h3 { font-size: 13px; color: #aaa; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .unmapped-note { color: #999; font-size: 12px; margin-bottom: 10px; }
+  #unmapped-breakdown { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+  .unmapped-ext { font-size: 12px; color: #ccc; background: #0f0f1a; padding: 6px 8px; border-radius: 4px; border: 1px solid #2a2a4e; }
+  .unmapped-count { color: #f59e0b; font-weight: 600; }
+"""
+
+        # Inject coupling styles into the <style> section
+        if '</style>' in modified_content:
+            modified_content = modified_content.replace(
+                '</style>',
+                coupling_styles + '\n</style>'
+            )
+
+        # Write the final HTML
+        _Path(output_path).write_text(modified_content, encoding="utf-8")  # nosec
+
+    finally:
+        # Clean up temp directory
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def write_redirect_pages(scope_entry: dict, output_dir: Path) -> None:
+    """Write redirect HTML files for a scope's previous slugs.
+
+    When a scope is renamed, create redirect pages at each old slug location
+    that point to the new location. This ensures links in old documentation,
+    saved URLs, and pull requests continue to work.
+
+    Traces PRD story 30: "As an engineer following a link in output generated
+    last month, I want it to still resolve after a package was renamed, so that
+    saved links and links in old pull requests do not rot."
+
+    Args:
+        scope_entry: Scope entry dict with:
+            - slug: Current slug
+            - previous_slugs: List of old slugs (if any)
+            - label: Scope label for display
+        output_dir: Base output directory (e.g., graphify-out/)
+
+    The function:
+    - Creates scopes/<old_slug>/graph.html for each previous slug
+    - Each redirect uses meta refresh + JavaScript for immediate navigation
+    - Content explains both old and new slug names for clarity
+    - Scopes with no previous slugs produce no redirect files
+    """
+    previous_slugs = scope_entry.get("previous_slugs", [])
+    if not previous_slugs:
+        return
+
+    current_slug = scope_entry["slug"]
+    scope_label = scope_entry.get("label", current_slug)
+
+    for old_slug in previous_slugs:
+        # Old location should redirect to new location
+        old_dir = output_dir / "scopes" / old_slug
+        old_html = old_dir / "graph.html"
+
+        # Relative path from old to new (always ../../scopes/<new>/graph.html)
+        new_url = f"../../scopes/{current_slug}/graph.html"
+
+        # Create redirect HTML
+        redirect_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="0; url={_html.escape(new_url)}">
+<title>Moved: {_html.escape(scope_label)}</title>
+<style>
+body {{
+  background: #15171a;
+  color: #e8e8ea;
+  font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  max-width: 40rem;
+  margin: 3rem auto;
+  padding: 2rem;
+}}
+h1 {{ color: #8ab0ff; }}
+a {{ color: #8ab0ff; }}
+code {{ background: #1e2126; padding: 0.2em 0.4em; border-radius: 3px; }}
+</style>
+<script>
+// Immediate redirect via JavaScript as backup
+window.location.href = {json.dumps(new_url)};
+</script>
+</head>
+<body>
+<h1>Scope Moved</h1>
+<p>The scope <strong>{_html.escape(scope_label)}</strong> has been renamed.</p>
+<p>Old slug: <code>{_html.escape(old_slug)}</code></p>
+<p>New slug: <code>{_html.escape(current_slug)}</code></p>
+<p>Redirecting to <a href="{_html.escape(new_url)}">{_html.escape(new_url)}</a>...</p>
+<p>If you are not redirected automatically, please click the link above.</p>
+</body>
+</html>
+"""
+
+        # Write redirect file
+        old_dir.mkdir(parents=True, exist_ok=True)
+        old_html.write_text(redirect_html, encoding="utf-8")
+

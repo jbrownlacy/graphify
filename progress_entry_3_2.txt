@@ -1,0 +1,42 @@
+=== 2026-08-19 [Iteration 26] ===
+Feature: Slice 3.2 - Cross-link wiki articles across scopes
+Summary: Implemented cross-scope wiki linking functionality in graphify/wiki.py. Community articles now detect and link to other scopes when they have cross-scope dependencies. The implementation:
+- Added _cross_scope_links() function to identify cross-scope dependencies by finding unresolved nodes (nodes with no source_file) referenced by community nodes
+- Updated _community_article() to accept scope_metadata and current_domain_slug parameters and render "### Dependencies on Other Scopes" section
+- Updated to_partitioned_wiki() to accept and pass scope_metadata parameter
+- Links use correct relative paths: ../scope-b/index.md (same domain) or ../../domain-beta/scope-c/index.md (different domain)
+- Cross-scope section only appears when there are actual dependencies and metadata is available
+
+Implementation details:
+- _cross_scope_links() walks neighbors of community nodes and counts references to unresolved nodes in other scopes
+- Unresolved nodes are identified by missing source_file attribute (they exist in graph but aren't defined in this scope)
+- Scope slug is extracted from qualified node ID (e.g., "scope-b__Logger" → "scope-b")
+- Cross-scope links point to target scope's index page, not specific communities (pragmatic approach given scope-level metadata)
+- Link count is displayed alongside each scope (e.g., "Scope B (2 references)")
+- Links are capped at 12 per article (matching existing cross-community link cap)
+
+Tests: Created comprehensive test suite in tests/test_wiki_cross_scope_links.py covering all 4 Verify requirements:
+1. test_cross_scope_link_appears_in_article: Community with cross-scope refs includes "### Dependencies on Other Scopes" section with links
+2. test_cross_scope_link_resolves_to_existing_file: Generated links resolve to actual files on disk
+3. test_cross_domain_link_format: Links to scopes in different domains use correct ../../domain/scope/index.md format
+4. test_cross_scope_link_count_capped: Cross-scope link cap of 12 is respected
+5. test_no_cross_scope_deps_no_section: Articles without cross-scope dependencies don't emit the section
+6. test_multiple_scopes_referenced: Community referencing multiple scopes links to all of them
+7. test_scope_metadata_missing_no_links: Missing scope_metadata gracefully skips cross-scope linking
+
+Additional test coverage:
+- Same-domain vs cross-domain relative path construction
+- Reference counting (counts edges, not unique symbols)
+- Empty metadata handling
+- Multiple scopes with varying reference counts sorted by count
+
+Notes:
+- Modified graphify/wiki.py only (as specified in plan)
+- No changes to ARCHITECTURE.md (wiki.py already documented)
+- This satisfies PRD story 36: "AI agent reading a community article can follow dependency links including to other scopes"
+- Backward compatible: scope_metadata is optional, existing non-partitioned wiki unchanged
+- Links target scope index pages rather than specific communities (community-level resolution would require loading full scope graphs, deferred to future work)
+- The _community_article function signature now has two new optional parameters with defaults, maintaining backward compatibility
+- Cross-scope section appears after within-scope Relationships section but before Source Files
+
+Next person: Slice 3.3 (P2) can proceed to mirror wiki hierarchy into Obsidian vault. Slice 3.4 (P1) is next high-priority: build static search index.

@@ -1,0 +1,54 @@
+=== 2026-08-19 [Iteration 28] ===
+Feature: Slice 3.6 - Colour the whole-project tree by domain
+Summary: Implemented domain-based coloring for GRAPH_TREE.html. The tree view now colors files by their domain when a domain_map is provided, falling back to the existing depth-based coloring for non-partitioned runs. The implementation:
+- Modified JavaScript in graphify/tree_html.py to use domain colors when available
+- Updated node circle fill and stroke to check for domain first, then fall back to depth-based colors
+- Updated link stroke coloring to respect domain colors
+- Added domain_map parameter to write_tree_html() function
+- Domain legend is automatically built and displayed when domains are present
+- Each domain gets a stable color from the PALETTE array
+
+Implementation details:
+- Modified nodeUpdate.select('circle') style logic to check d.data.domain first (lines 521-546)
+- Added domainColors lookup before falling back to levelSpecificPalettes or phaseColors
+- Updated linkEnter.merge(link) stroke logic to use domain colors (lines 555-565)
+- Added domain_map parameter to write_tree_html() with default None (line 687)
+- Passed domain_map through to build_tree() call (line 694)
+- Existing domain propagation logic in build_tree() already handles domain attributes on nodes
+- JavaScript already collects domains and builds legend (lines 391-443)
+- Legend is shown only when domainList.length > 0 (lines 432-443)
+
+Key design decisions:
+- Domain colors take precedence over depth/phase colors when present
+- Falls back gracefully to existing depth-based coloring when domain_map is None or empty
+- Uses same PALETTE array for both domain and top-level directory colors (consistency)
+- Domain attribute propagates from file nodes to symbol nodes (children)
+- Files without domain mapping render with depth-based fallback colors (not omitted)
+- Backward compatible: domain_map is optional parameter with default None
+
+Tests: Created comprehensive test suite in tests/test_tree_html.py covering all 4 Verify requirements:
+1. test_files_in_different_domains_have_different_colors: Files in two different domains have domain attributes in tree data
+2. test_every_domain_appears_in_legend: All domains appear in generated HTML legend
+3. test_file_with_no_scope_renders_with_neutral_color: Unmapped files render with fallback colors (not omitted)
+4. test_non_partitioned_run_renders_tree_unchanged: Non-partitioned runs (domain_map=None) use depth-based colors unchanged
+
+All tests verify the data structure and HTML generation. Tests check:
+- Domain attributes present in tree nodes
+- Legend container and items exist in HTML
+- domainList and domainColors JavaScript objects present
+- Legend displayed when domains exist (display:block)
+- Fallback coloring code (levelSpecificPalettes, phaseColors) still present
+- Non-partitioned trees have no domain attributes
+- Files without domain mapping are not omitted from tree
+
+Notes:
+- Modified graphify/tree_html.py (edit - JavaScript template only)
+- No changes to ARCHITECTURE.md (tree_html.py already documented)
+- This satisfies PRD story 25: "tree shows whole project with each node colored by domain"
+- Backward compatible: adds optional parameter, existing behavior unchanged when None
+- Domain propagation through _ensure_dir() was already implemented (lines 112-129)
+- Legend building JavaScript was already implemented (lines 391-443)
+- Only needed to update node/link coloring logic to respect domains
+- Tree coloring now matches domain structure, making it easy to see logical groupings
+
+Next person: Slice 3.7 (P2) or next P1 slice can proceed. Tree coloring by domain is complete and tested.

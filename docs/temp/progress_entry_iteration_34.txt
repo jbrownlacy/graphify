@@ -1,0 +1,68 @@
+=== 2026-08-19 [Iteration 34] ===
+Feature: Slice 3.15 - Discover Python, Go, CMake, and Bazel units as scopes
+Summary: Implemented discovery for the remaining supported build systems in graphify/scopes.py. Each system contributes manifest-based scopes with stable identity from declared names. The implementation:
+- Added _discover_python_projects() for pyproject.toml files (PEP 621 [project] and Poetry [tool.poetry] formats)
+- Added _discover_go_modules() for go.mod files (extracts module name from "module" declaration)
+- Added _discover_cmake_targets() for CMakeLists.txt files (extracts name from project() declaration)
+- Added _discover_bazel_packages() for BUILD/BUILD.bazel files (uses directory path as package name)
+- Integrated all four into plan_scopes() discovery chain: Unreal → npm → Cargo → .NET → Python → Go → CMake → Bazel → directory fallback
+- Each discovery function follows the same pattern as existing ones: find manifest files → parse for declared name → assign files → create scopes → handle unassigned files
+- Identity format: "module:<declared-name>" (same as other systems, for reconciliation compatibility)
+- Falls back gracefully: malformed manifests → use directory name; no manifests → directory partitioning
+- Empty projects are skipped (no files assigned)
+- Deterministic ordering via sorted() on discovered units and unassigned file groups
+
+Implementation details:
+- Python: Supports both PEP 621 ([project]) and Poetry ([tool.poetry]) formats; uses tomllib (Python >= 3.11) or tomli fallback
+- Go: Parses first "module" line from go.mod; simple line-based parsing (no complex TOML)
+- CMake: Regex to extract project() declaration with or without quotes; handles "project(Name)" and 'project("Name")'
+- Bazel: Each BUILD or BUILD.bazel file defines a package; package name is directory name (Bazel convention)
+- Root-level manifests (Path(".")) get special handling: assign files only if not claimed by deeper projects
+- All four systems maintain total file coverage invariant by creating directory scopes for unassigned files
+
+Tests: Created comprehensive test suite in tests/test_python_go_cmake_bazel_discovery.py covering all 4 Verify requirements plus edge cases:
+1. test_python_project_produces_manifest_scope: pyproject.toml produces manifest scope
+2. test_python_project_identity_from_project_name: Identity from [project] name, not directory
+3. test_go_module_produces_manifest_scope: go.mod produces manifest scope
+4. test_go_module_identity_from_module_declaration: Identity from module declaration, not directory
+5. test_cmake_target_produces_manifest_scope: CMakeLists.txt produces manifest scope
+6. test_cmake_target_identity_from_project_declaration: Identity from project() name, not directory
+7. test_bazel_package_produces_manifest_scope: BUILD file produces manifest scope
+8. test_bazel_package_identity_from_directory_name: Bazel uses directory name (package path convention)
+9. test_mixed_build_systems_all_discovered: First matching system in chain takes precedence
+10. test_total_file_coverage_python: Python discovery maintains total coverage (unassigned → directory scopes)
+11. test_total_file_coverage_go: Go discovery maintains total coverage
+12. test_total_file_coverage_cmake: CMake discovery maintains total coverage
+13. test_total_file_coverage_bazel: Bazel discovery maintains total coverage
+14. test_python_poetry_format_supported: [tool.poetry] format works (Poetry projects)
+15. test_cmake_with_quoted_project_name: Quoted project names parsed correctly
+16. test_python_malformed_pyproject_falls_back: Malformed TOML falls back without raising
+17. test_go_malformed_go_mod_falls_back: Missing module line uses directory name
+18. test_cmake_malformed_cmakelists_falls_back: Missing project() uses directory name
+19. test_deterministic_ordering_python: Multiple calls return same scope order
+20. test_deterministic_ordering_go: Go discovery is deterministic
+21. test_deterministic_ordering_cmake: CMake discovery is deterministic
+22. test_deterministic_ordering_bazel: Bazel discovery is deterministic
+
+All tests follow established patterns (fixtures in tmp_path, manifest file creation, plan_scopes() invocation, assertions on returned scopes).
+
+Notes:
+- Modified graphify/scopes.py only (added four new discovery functions and integrated into plan_scopes)
+- No changes to ARCHITECTURE.md needed (scopes.py already documented in module table from Slice 1.1)
+- This satisfies PRD story 3: "partition plan comes from the repo's own build declarations"
+- Follows same pattern as Unreal, npm, Cargo, and .NET discovery functions
+- Backward compatible: each discovery only engages when manifest files are present
+- Non-matching repos unaffected: falls through to next system or directory fallback
+- Discovery chain is sequential with early return: first matching system wins
+- Identity reconciliation (Slice 2.7-2.8) will work automatically since all systems use "module:" identity prefix
+- Future work: Large unit splitting (target_files_per_scope parameter accepted but not yet implemented, same as other systems)
+
+Limitations (by design for Slice 3.15 scope):
+- Does not yet split oversize units into sub-scopes (deferred, consistent with other systems)
+- Does not extract declared dependencies between units (could be added like Unreal .Build.cs parsing)
+- Python: Does not handle namespace packages or editable installs (focuses on declared projects)
+- Go: Does not parse go.work workspace files (focuses on individual go.mod modules)
+- CMake: Does not parse subdirectory CMakeLists.txt hierarchies (each is treated as independent target)
+- Bazel: Does not parse WORKSPACE files or extract target names from BUILD files (package-level only)
+
+Next person: All P1 Milestone 3 discovery slices are now complete. Slice 3.16 (P1, remove subfolder gate from skill) can proceed.

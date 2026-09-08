@@ -35,7 +35,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-__all__ = ["normalize_id", "make_id"]
+__all__ = ["normalize_id", "make_id", "qualify_id", "unqualify_id"]
 
 
 def normalize_id(s: str) -> str:
@@ -66,3 +66,66 @@ def make_id(*parts: str) -> str:
     what the builder produces from the joined string.
     """
     return normalize_id("_".join(p.strip("_.") for p in parts if p))
+
+
+def qualify_id(node_id: str, scope_slug: str) -> str:
+    """Prefix a node ID with a scope qualifier.
+
+    Returns ``scope_slug::node_id``. The separator ``::`` matches the multi-repo
+    global graph convention (:func:`graphify.build.prefix_graph_for_global`), so
+    cross-scope identifier qualification uses the same mechanism monorepo-internal
+    partitioning already uses for cross-repo isolation.
+
+    Idempotent: qualifying an already-qualified ID with the same slug returns the
+    input unchanged. Qualifying with a DIFFERENT slug is a contract violation and
+    will produce a malformed double-prefixed ID; callers must not do this.
+
+    Args:
+        node_id: The node identifier to qualify (may already be qualified).
+        scope_slug: The scope slug to use as a prefix.
+
+    Returns:
+        The qualified identifier: ``scope_slug::node_id``, or the input unchanged
+        if it already starts with ``scope_slug::``.
+
+    Examples:
+        >>> qualify_id("module_cpp", "renderer")
+        'renderer::module_cpp'
+        >>> qualify_id("renderer::module_cpp", "renderer")
+        'renderer::module_cpp'
+        >>> qualify_id("auth_session_validatetoken", "backend-api")
+        'backend-api::auth_session_validatetoken'
+    """
+    if not scope_slug:
+        return node_id
+    prefix = f"{scope_slug}::"
+    if node_id.startswith(prefix):
+        return node_id
+    return f"{prefix}{node_id}"
+
+
+def unqualify_id(qualified_id: str) -> str:
+    """Extract the local (unqualified) portion of a qualified node ID.
+
+    Splits on the first ``::`` and returns everything after it. If the input
+    contains no ``::`` separator, returns the input unchanged (it was never
+    qualified).
+
+    Args:
+        qualified_id: A potentially scope-qualified node identifier.
+
+    Returns:
+        The local ID portion after the first ``::`, or the input unchanged if no
+        separator is present.
+
+    Examples:
+        >>> unqualify_id("renderer::module_cpp")
+        'module_cpp'
+        >>> unqualify_id("backend-api::auth_session_validatetoken")
+        'auth_session_validatetoken'
+        >>> unqualify_id("module_cpp")
+        'module_cpp'
+    """
+    if "::" not in qualified_id:
+        return qualified_id
+    return qualified_id.split("::", 1)[1]
