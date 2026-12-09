@@ -23,6 +23,7 @@ from .resolver_registry import (
 )
 from .ruby_resolution import resolve_ruby_member_calls
 from .pascal_resolution import resolve_pascal_inherited_calls
+from .uasset_resolution import drop_resolved_unreal_placeholders, resolve_unreal_asset_refs
 
 # --- migrated to graphify/extractors/ (see graphify/extractors/MIGRATION.md) ---
 from graphify.extractors.base import (  # noqa: F401
@@ -54,6 +55,7 @@ from graphify.extractors.rust import extract_rust  # noqa: F401
 from graphify.extractors.sln import extract_sln  # noqa: F401
 from graphify.extractors.sql import extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform  # noqa: F401
+from graphify.extractors.uasset import extract_uasset  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
@@ -1957,13 +1959,85 @@ def _augment_cpp_string_tests(path: Path, result: dict) -> dict:
     return result
 
 
+# Unreal Engine reflection / export macros. tree-sitter-cpp cannot expand them,
+# and they wreck the parse: `class MYGAME_API AFoo : public ABar` reads as a
+# function named AFoo (no class, no base, no methods), and a `UFUNCTION(...)`
+# before each method turns into a phantom `references UFUNCTION` edge. They
+# carry no structure graphify uses, so they are blanked out before parsing.
+_UE_MARKER_RE = re.compile(
+    rb"\.generated\.h\"|\bGENERATED_(?:U\w+_)?BODY\b|\bU(?:CLASS|STRUCT|ENUM|INTERFACE|FUNCTION|PROPERTY)\s*\("
+    rb"|\b(?:class|struct)\s+[A-Z][A-Z0-9_]*_API\b"
+)
+# Macros taking a parenthesised argument list (balanced, string-aware).
+_UE_PAREN_MACRO_RE = re.compile(
+    rb"\b(?:UCLASS|USTRUCT|UENUM|UINTERFACE|UFUNCTION|UPROPERTY|UDELEGATE|UPARAM|UMETA"
+    rb"|GENERATED_BODY|GENERATED_UCLASS_BODY|GENERATED_USTRUCT_BODY"
+    rb"|GENERATED_UINTERFACE_BODY|GENERATED_IINTERFACE_BODY)\s*\("
+)
+# Module export macros (MYGAME_API, ENGINE_API) — bare tokens.
+_UE_API_MACRO_RE = re.compile(rb"\b[A-Z][A-Z0-9_]*_API\b")
+
+
+def _blank(buf: bytearray, start: int, end: int) -> None:
+    """Overwrite buf[start:end] with spaces, keeping newlines (line numbers and
+    byte offsets of everything else stay exact)."""
+    for i in range(start, end):
+        if buf[i] not in (0x0A, 0x0D):
+            buf[i] = 0x20
+
+
+def _mask_unreal_macros(source: bytes) -> bytes | None:
+    """Blank UE reflection/export macros out of C++ *source*.
+
+    Returns None when the file shows no Unreal markers (the common case for
+    non-UE C++), so ordinary code is parsed byte-for-byte as before.
+    """
+    if not _UE_MARKER_RE.search(source):
+        return None
+    buf = bytearray(source)
+    for m in _UE_PAREN_MACRO_RE.finditer(source):
+        if buf[m.start()] == 0x20:
+            continue  # already inside a blanked span
+        depth, i, n = 0, m.end() - 1, len(source)
+        quote = 0
+        while i < n:
+            c = source[i]
+            if quote:
+                if c == 0x5C:      # backslash escape inside a literal
+                    i += 2
+                    continue
+                if c == quote:
+                    quote = 0
+            elif c in (0x22, 0x27):
+                quote = c
+            elif c == 0x28:
+                depth += 1
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0:
+            continue  # unbalanced (macro split by the preprocessor?) — leave it
+        _blank(buf, m.start(), i + 1)
+    for m in _UE_API_MACRO_RE.finditer(source):
+        _blank(buf, m.start(), m.end())
+    return bytes(buf)
+
+
 def extract_cpp(path: Path) -> dict:
     """Extract functions, classes, and includes from a .cpp/.cc/.cxx/.hpp file.
 
     Recovers doctest/Catch2 ``TEST_CASE("name")`` test cases that tree-sitter-cpp
     drops as ERROR nodes (issue #2594), mirroring the Spock fallback for Groovy.
+    Unreal Engine macros are blanked first (see ``_mask_unreal_macros``).
     """
-    result = _extract_generic(path, _CPP_CONFIG)
+    masked = None
+    try:
+        masked = _mask_unreal_macros(path.read_bytes())
+    except OSError:
+        pass
+    result = _extract_generic(path, _CPP_CONFIG, source_override=masked)
     return _augment_cpp_string_tests(path, result)
 
 
@@ -3855,6 +3929,15 @@ register_language_resolver(
         "kotlin_qualified_calls", frozenset({".kt", ".kts"}), _resolve_kotlin_qualified_calls
     )
 )
+# Unreal assets: rebind `/Script/Module.Type` / `/Game/...` placeholder edges
+# from .uasset/.umap extraction to the C++ and Blueprint nodes they name. Lives
+# in graphify.uasset_resolution; placeholders it binds are dropped right after
+# the registry run (drop_resolved_unreal_placeholders).
+register_language_resolver(
+    LanguageResolver(
+        "unreal_asset_refs", frozenset({".uasset", ".umap"}), resolve_unreal_asset_refs
+    )
+)
 
 
 # Inline markdown link: [text](target "optional title"). The negative lookbehind
@@ -4962,6 +5045,9 @@ _DISPATCH: dict[str, Any] = {
     ".cshtml": extract_razor,
     ".cls": extract_apex,
     ".trigger": extract_apex,
+    # Unreal Engine packages: header-only binary parse (extractors/uasset.py).
+    ".uasset": extract_uasset,
+    ".umap": extract_uasset,
 }
 
 
@@ -5053,6 +5139,8 @@ def _is_objc_header(path: Path) -> bool:
 _CPP_HEADER_MARKERS = (
     b"class ", b"namespace ", b"template", b"::",
     b"public:", b"private:", b"protected:",
+    # Unreal headers (a USTRUCT/UENUM-only header may contain none of the above).
+    b".generated.h", b"GENERATED_BODY",
 )
 
 
@@ -6550,6 +6638,9 @@ def extract(
         all_edges.extend(_rl_edges[_e0:])
     else:
         run_language_resolvers(paths, per_file, all_nodes, all_edges)
+    # The Unreal resolver only MARKS the placeholders it bound (it may be
+    # handed a scratch node list above); remove them from the real one.
+    drop_resolved_unreal_placeholders(all_nodes, all_edges)
 
     # Relativize source_file fields so paths are portable across machines (#555).
     # When the node's id was itself minted from the absolute path, remap it to a

@@ -542,7 +542,7 @@ graphify export obsidian
 Generate the HTML graph (always, unless `--no-viz`):
 
 ```bash
-graphify export html  # auto-aggregates to community view if graph > 5000 nodes
+graphify export html  # > 5000 nodes: explorable view (communities expand on demand)
 # or: graphify export html --no-viz
 ```
 

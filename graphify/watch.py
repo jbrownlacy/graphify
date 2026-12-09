@@ -1708,26 +1708,25 @@ def _rebuild_code(
                 # leaves a project that crossed the threshold with no
                 # visualization at all, and the file is gone before the user
                 # sees the message. The export path (#1019) already re-renders
-                # the community-aggregation view in exactly this case, so do
-                # the same here: current AND present beats current OR present.
+                # the explorable view in exactly this case, so do the same
+                # here: current AND present beats current OR present.
                 from graphify.exporters.html import _viz_node_limit
                 if html_target.exists():
                     html_target.unlink()
                 limit = _viz_node_limit()
                 if limit <= 0:
                     # GRAPHIFY_VIZ_NODE_LIMIT=0 means "no HTML viz" (CI runners),
-                    # so honour it rather than aggregating around it.
+                    # so honour it rather than rendering around it.
                     print(f"[graphify watch] Skipped graph.html: {viz_err}")
                 else:
                     try:
                         to_html(G, communities, str(html_target),
                                 community_labels=labels or None, node_limit=limit)
-                        # The aggregator declines to write a single-community
-                        # graph, so trust the file rather than the call.
+                        # Trust the file rather than the call.
                         html_written = html_target.exists()
                     except Exception as fallback_err:
                         print(f"[graphify watch] Skipped graph.html: {viz_err} "
-                              f"(aggregated view also failed: {fallback_err})")
+                              f"(explorable view also failed: {fallback_err})")
 
         # Regenerate callflow HTML if the user previously generated one —
         # opt-in by existence so users who never ran callflow-html aren't affected.
