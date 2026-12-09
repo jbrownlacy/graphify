@@ -2273,6 +2273,28 @@ def select_scope_files(
     ]
 
 
+# Edge relations whose target names a module/file the source depends on.
+_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports", "dynamic_import"})
+
+
+def collect_external_imports(extraction: dict[str, Any]) -> list[str]:
+    """Return import targets of a raw extraction that are not nodes in it.
+
+    These are the scope's outgoing module dependencies: stdlib and third-party
+    imports plus imports of modules that live in another scope. The linker
+    tells them apart by joining against other scopes' ``export_modules``.
+    """
+    node_ids = {node.get("id") for node in extraction.get("nodes", [])}
+    targets: set[str] = set()
+    for edge in extraction.get("edges", []):
+        if edge.get("relation") not in _IMPORT_RELATIONS:
+            continue
+        target = edge.get("target")
+        if isinstance(target, str) and target and target not in node_ids:
+            targets.add(target)
+    return sorted(targets)
+
+
 def build_scope(
     scope_entry: dict[str, Any],
     all_files: list[Path],
@@ -2328,6 +2350,7 @@ def build_scope(
     input_tokens = 0
     output_tokens = 0
 
+    external_imports: list[str] = []
     if not scope_files:
         # Empty scope - create an empty graph
         from graphify.build import build_from_json
@@ -2353,6 +2376,11 @@ def build_scope(
         # For now, skip semantic extraction in this slice
         # (Slice 1.7 focuses on AST-only scope building)
         # Semantic extraction will be added in future slices if needed
+
+        # build() prunes edges whose target is not a node in this scope, which
+        # erases every import of another scope's module. Capture them first so
+        # the card can carry them to the cross-scope linker.
+        external_imports = collect_external_imports(ast_result)
 
         # Build the graph from AST results
         G = build(
@@ -2417,7 +2445,13 @@ def build_scope(
     }
 
     # Build the card, passing the scope files for unmapped file tracking
-    card = build_card(G_qualified, scope_entry, analysis=analysis, all_scope_files=scope_files)
+    card = build_card(
+        G_qualified,
+        scope_entry,
+        analysis=analysis,
+        all_scope_files=scope_files,
+        external_imports=external_imports,
+    )
 
     # Add metadata for scope-bounded traversal detection (#slice-2.14)
     # The unresolved_refs from the card tell affected_nodes() this is a scope graph

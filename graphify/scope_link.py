@@ -59,7 +59,9 @@ def link_scopes(
     export_index: dict[str, list[str]] = {}
     for card in cards:
         slug = card["slug"]
-        for symbol in card.get("exports", []):
+        # Unreal object paths join exactly like symbols: an asset placeholder's
+        # unresolved ref is "/Script/MyGame.MyCharacter", never a bare label.
+        for symbol in [*card.get("exports", []), *card.get("unreal_exports", [])]:
             if symbol not in export_index:
                 export_index[symbol] = []
             export_index[symbol].append(slug)
@@ -78,6 +80,12 @@ def link_scopes(
 
         for symbol in unresolved:
             exporters = export_index.get(symbol, [])
+
+            # A placeholder in one file for a symbol another file of the same
+            # scope defines resolves locally: it is neither a cross-scope edge
+            # (that would be a self-loop) nor unresolved.
+            if from_slug in exporters:
+                continue
 
             if len(exporters) == 0:
                 # Symbol resolves nowhere - globally unresolved
@@ -105,6 +113,11 @@ def link_scopes(
                     )
                     edge["symbols"].append(symbol)
                     edge["ambiguous"] = True
+
+    # Join import targets against the modules each scope defines. Unmatched
+    # imports are stdlib/third-party and deliberately not reported as
+    # globally unresolved: that list is for repo symbols that resolve nowhere.
+    _add_import_edges(cards, cross_scope_edges, edge_index)
 
     # Process declared module dependencies (Unreal .Build.cs)
     if scope_entries:
@@ -162,6 +175,43 @@ def link_scopes(
     }
 
     return result
+
+
+def _add_import_edges(
+    cards: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    edge_index: dict[tuple[str, str], dict[str, Any]],
+) -> None:
+    """Add cross-scope edges from module imports.
+
+    Each card's ``unresolved_imports`` (import targets outside the scope) is
+    joined against every other card's ``export_modules``. Each imported module
+    is recorded in the edge's ``symbols`` so it counts toward coupling weight,
+    and the edge gains an ``import`` provenance marker. A module defined by
+    more than one scope (a node-ID collision) links to all of them and marks
+    the edge ambiguous, matching the symbol join.
+    """
+    module_index: dict[str, list[str]] = {}
+    for card in cards:
+        for module_id in card.get("export_modules", []):
+            module_index.setdefault(module_id, []).append(card["slug"])
+
+    if not module_index:
+        return
+
+    for card in cards:
+        from_slug = card["slug"]
+        for module_id in card.get("unresolved_imports", []):
+            owners = [s for s in module_index.get(module_id, []) if s != from_slug]
+            for to_slug in owners:
+                edge = _find_or_create_edge(edges, from_slug, to_slug, edge_index)
+                provenance = _ensure_provenance(edge)
+                if module_id not in edge["symbols"]:
+                    edge["symbols"].append(module_id)
+                if "import" not in provenance:
+                    provenance.append("import")
+                if len(owners) > 1:
+                    edge["ambiguous"] = True
 
 
 def _add_declared_dependencies(
@@ -251,17 +301,22 @@ def _add_declared_edge(
     # Find or create edge
     edge = _find_or_create_edge(edges, from_slug, to_slug, edge_index)
 
-    # Add provenance marker
-    if "provenance" not in edge:
-        edge["provenance"] = []
-
+    provenance = _ensure_provenance(edge)
     provenance_marker = f"declared_{dep_type}"
-    if provenance_marker not in edge["provenance"]:
-        edge["provenance"].append(provenance_marker)
+    if provenance_marker not in provenance:
+        provenance.append(provenance_marker)
 
-    # If this edge also has symbols (from symbol-join), add provenance for that too
-    if edge.get("symbols") and "symbol_join" not in edge["provenance"]:
-        edge["provenance"].insert(0, "symbol_join")
+
+def _ensure_provenance(edge: dict[str, Any]) -> list[str]:
+    """Return the edge's provenance list, creating it on first use.
+
+    The symbol join creates edges without provenance, so an edge that already
+    has symbols but no provenance list got them from the symbol join; record
+    that before any later stage (import, declared) adds its own marker.
+    """
+    if "provenance" not in edge:
+        edge["provenance"] = ["symbol_join"] if edge.get("symbols") else []
+    return edge["provenance"]
 
 
 def _find_or_create_edge(
@@ -367,7 +422,14 @@ def _compute_global_god_nodes(
                 "scope": "global",
             })
 
-    # Sort by global_degree descending, then by label for stability
-    all_god_nodes.sort(key=lambda x: (-x["global_degree"], x["label"]))
+    # Test scopes rank after every non-test scope (their hubs are test helpers
+    # called from every test, not product abstractions); within each group,
+    # global_degree descending, then label for stability.
+    from graphify.paths import _is_test_path
+
+    test_scopes = {card["slug"] for card in cards if _is_test_path(card.get("path") or "")}
+    all_god_nodes.sort(
+        key=lambda x: (x["scope_slug"] in test_scopes, -x["global_degree"], x["label"])
+    )
 
     return all_god_nodes[:top_n]
