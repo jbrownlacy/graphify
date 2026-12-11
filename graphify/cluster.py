@@ -94,20 +94,91 @@ def label_communities_by_hub(
 
     Used as the default (no-backend) labeler; an LLM naming pass, when configured,
     overrides these with richer names.
+
+    The hub is chosen among members that are not ranking noise (file nodes,
+    placeholders such as an imported ``Path``, builtins, structural containers;
+    see ``analyze._is_ranking_noise``), preferring non-test code; it falls back
+    to the plain highest-degree member when every member is noise.
+
+    Communities that would share a label (for example the same heading in
+    several copies of a generated document) get the hub's source file stem
+    appended, then the community id if that still collides, so every label
+    in a report is distinct.
     """
+    from graphify.analyze import _is_ranking_noise, _is_test_node
+
     labels: dict[int, str] = {}
+    hubs: dict[int, str] = {}
     for cid, members in communities.items():
         present = [n for n in members if n in G]
         if not present:
             labels[cid] = f"Community {cid}"
             continue
-        # highest degree wins; ties broken by node id (ascending) for determinism
-        hub = min(present, key=lambda n: (-G.degree(n), str(n)))
+        # Real, non-test entities first; then highest degree; ties broken by
+        # node id (ascending) for determinism.
+        hub = min(
+            present,
+            key=lambda n: (_is_ranking_noise(G, n), _is_test_node(G, n), -G.degree(n), str(n)),
+        )
+        hubs[cid] = hub
         name = str(G.nodes[hub].get("label") or hub).strip()
         if name.endswith("()"):
             name = name[:-2]
         labels[cid] = name or f"Community {cid}"
-    return labels
+    return _disambiguate_labels(G, labels, hubs)
+
+
+def _disambiguate_labels(
+    G: nx.Graph, labels: dict[int, str], hubs: dict[int, str]
+) -> dict[int, str]:
+    from collections import Counter
+    from pathlib import PurePosixPath
+
+    counts = Counter(labels.values())
+    if all(c == 1 for c in counts.values()):
+        return labels
+
+    groups: dict[str, list[int]] = {}
+    for cid, name in labels.items():
+        if counts[name] > 1:
+            groups.setdefault(name, []).append(cid)
+
+    def shortest_unique_tails(parts: dict[int, tuple[str, ...]]) -> tuple[dict[int, str], bool]:
+        longest = max(len(p) for p in parts.values())
+        tails: dict[int, str] = {}
+        for k in range(1, longest + 1):
+            tails = {cid: "/".join(p[-k:]) for cid, p in parts.items()}
+            if len(set(tails.values())) == len(tails):
+                return tails, True
+        return tails, False
+
+    result = dict(labels)
+    for name, cids in groups.items():
+        sources: dict[int, PurePosixPath] = {}
+        for cid in cids:
+            source = str(G.nodes[hubs[cid]].get("source_file") or "") if cid in hubs else ""
+            if source:
+                sources[cid] = PurePosixPath(source.replace("\\", "/"))
+        if not sources:
+            continue
+        # Shortest path tail that tells this group's sources apart: the file
+        # stem when stems differ, more parent directories when they don't
+        # (skills/codex/references/query.md vs skills/amp/references/query.md),
+        # and the extension only when nothing else does (sample.java vs sample.kt).
+        tails, unique = shortest_unique_tails(
+            {cid: p.with_suffix("").parts for cid, p in sources.items()}
+        )
+        if not unique:
+            tails, _ = shortest_unique_tails({cid: p.parts for cid, p in sources.items()})
+        for cid, tail in tails.items():
+            if tail and tail != name:
+                result[cid] = f"{name} ({tail})"
+
+    counts = Counter(result.values())
+    for cid in sorted(result):
+        if counts[result[cid]] > 1:
+            result[cid] = f"{result[cid]} #{cid}"
+    return result
 
 
 def community_member_sigs(communities: dict[int, list[str]]) -> dict[int, str]:

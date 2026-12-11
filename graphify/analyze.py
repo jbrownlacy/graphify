@@ -106,27 +106,83 @@ def _is_json_key_node(G: nx.Graph, node_id: str) -> bool:
     return label in _JSON_NOISE_LABELS
 
 
+# A node whose edges are almost all `contains` is a structural container - a
+# document's root heading (a CHANGELOG's title owns every release section) or a
+# JSON manifest root - not an abstraction other code depends on. File nodes are
+# the same shape and are already excluded by _is_file_node.
+_STRUCTURAL_CONTAINER_RATIO = 0.9
+_STRUCTURAL_CONTAINER_MIN_DEGREE = 10
+
+
+def _is_structural_container(G: nx.Graph, node_id: str) -> bool:
+    degree = G.degree(node_id)
+    if degree < _STRUCTURAL_CONTAINER_MIN_DEGREE:
+        return False
+    if G.is_directed():
+        edges = list(G.in_edges(node_id, data=True)) + list(G.out_edges(node_id, data=True))
+    else:
+        edges = list(G.edges(node_id, data=True))
+    if not edges:
+        return False
+    contains = sum(1 for _, _, data in edges if data.get("relation") == "contains")
+    return contains / len(edges) >= _STRUCTURAL_CONTAINER_RATIO
+
+
+def _is_ranking_noise(G: nx.Graph, node_id: str) -> bool:
+    """True for nodes that must never be reported as a hub or god node.
+
+    File-level hubs, placeholder/concept nodes, JSON key noise, builtin and
+    stdlib type names, and structural containers all accumulate edges
+    mechanically rather than by being depended on.
+    """
+    return (
+        _is_file_node(G, node_id)
+        or _is_concept_node(G, node_id)
+        or _is_json_key_node(G, node_id)
+        or G.nodes[node_id].get("label", "") in _BUILTIN_NOISE_LABELS
+        or _is_structural_container(G, node_id)
+    )
+
+
+def _is_test_node(G: nx.Graph, node_id: str) -> bool:
+    """True when the node is defined in a test file or test directory."""
+    from graphify.paths import _is_test_path
+
+    return _is_test_path(G.nodes[node_id].get("source_file") or "")
+
+
 def god_nodes(G: nx.Graph, top_n: int = 10) -> list[dict]:
     """Return the top_n most-connected real entities - the core abstractions.
 
     File-level hub nodes are excluded: they accumulate import/contains edges
     mechanically and don't represent meaningful architectural abstractions.
+    See _is_ranking_noise for the full exclusion list.
+
+    Test code ranks after non-test code: test helpers (fixture writers,
+    assertion wrappers) are called from every test and would otherwise crowd
+    the product's abstractions out of a whole-repo ranking. They still fill any
+    slots left over, so a graph of only tests reports its own hubs.
     """
     degree = dict(G.degree())
     sorted_nodes = sorted(degree.items(), key=lambda x: x[1], reverse=True)
-    result = []
+    result: list[dict] = []
+    deferred_tests: list[dict] = []
     for node_id, deg in sorted_nodes:
-        if _is_file_node(G, node_id) or _is_concept_node(G, node_id) or _is_json_key_node(G, node_id):
+        if _is_ranking_noise(G, node_id):
             continue
-        if G.nodes[node_id].get("label", "") in _BUILTIN_NOISE_LABELS:
-            continue
-        result.append({
+        entry = {
             "id": node_id,
             "label": G.nodes[node_id].get("label", node_id),
             "degree": deg,
-        })
+        }
+        if _is_test_node(G, node_id):
+            if len(deferred_tests) < top_n:
+                deferred_tests.append(entry)
+            continue
+        result.append(entry)
         if len(result) >= top_n:
             break
+    result.extend(deferred_tests[: top_n - len(result)])
     return result
 
 

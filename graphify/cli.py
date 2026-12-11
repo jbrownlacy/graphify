@@ -2175,7 +2175,7 @@ def dispatch_command(cmd: str) -> None:
         print("Loading existing graph...")
         # Solution 3 (#1019): don't hard-exit on an oversized graph.json here.
         # Core outputs (graph.json + GRAPH_REPORT.md) still get written; the
-        # graph.html render below falls back to the community-aggregation view
+        # graph.html render below falls back to the explorable view
         # (node_limit=5000) when over the cap.
         from graphify.security import check_graph_file_size_cap as _check_cap
         _over_cap = False
@@ -2189,7 +2189,7 @@ def dispatch_command(cmd: str) -> None:
                 _over_cap_bytes = -1
             print(
                 f"warning: graph.json exceeds cap ({_over_cap_bytes} bytes); "
-                f"falling back to community-aggregation view (node_limit=5000)",
+                f"falling back to the explorable view (node_limit=5000)",
                 file=sys.stderr,
             )
         _raw = json.loads(graph_json.read_text(encoding="utf-8"))
@@ -2439,8 +2439,8 @@ def dispatch_command(cmd: str) -> None:
             print(f"Done - {len(communities)} communities. GRAPH_REPORT.md and graph.json updated (--no-viz; graph.html removed).")
         else:
             try:
-                # Over-cap fallback (#1019): force the community-aggregation
-                # path so an oversized graph still renders a usable graph.html.
+                # Over-cap fallback (#1019): force the explorable view so an
+                # oversized graph still renders a usable graph.html.
                 _node_limit = 5000 if _over_cap else None
                 to_html(G, communities, str(html_target), community_labels=labels or None,
                         node_limit=_node_limit)
@@ -2955,7 +2955,7 @@ def dispatch_command(cmd: str) -> None:
 
         # Solution 3 (#1019): for the HTML view, an oversized graph.json should
         # not be a hard error. Detect the over-cap condition here and fall back
-        # to the community-aggregation view (node_limit=5000) below instead of
+        # to the explorable view (node_limit=5000) below instead of
         # exiting 1. All other subcommands keep the hard cap.
         _over_cap = False
         try:
@@ -2969,7 +2969,7 @@ def dispatch_command(cmd: str) -> None:
                     _over_cap_bytes = -1
                 print(
                     f"warning: graph.json exceeds cap ({_over_cap_bytes} bytes); "
-                    f"falling back to community-aggregation view (node_limit=5000)",
+                    f"falling back to the explorable view (node_limit=5000)",
                     file=sys.stderr,
                 )
             else:
@@ -3031,8 +3031,8 @@ def dispatch_command(cmd: str) -> None:
                     html_target.unlink()
                 print("--no-viz: skipped graph.html")
             else:
-                # Over-cap fallback (#1019): force the community-aggregation
-                # path so the oversized graph still renders a usable artifact.
+                # Over-cap fallback (#1019): force the explorable view so the
+                # oversized graph still renders a usable artifact.
                 _effective_node_limit = 5000 if _over_cap else node_limit
                 _to_html(G, communities, str(out_dir / "graph.html"),
                          community_labels=labels or None, node_limit=_effective_node_limit)

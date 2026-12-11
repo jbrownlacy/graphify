@@ -214,6 +214,11 @@ def _viz_node_limit() -> int:
     except ValueError:
         return MAX_NODES_FOR_VIZ
 
+def _to_explorable_html(G, communities, output_path, community_labels, limit, learning_overlay) -> None:
+    from graphify.exporters.html_explore import write_explorable_html
+    write_explorable_html(G, communities, output_path, community_labels, limit, learning_overlay)
+
+
 def _html_styles() -> str:
     return """<style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -254,7 +259,12 @@ def _html_styles() -> str:
   #select-all-cb:indeterminate::after { content: ''; position: absolute; left: 2px; top: 5px; width: 8px; height: 2px; background: #fff; border: none; transform: none; }
 </style>"""
 
-def _hyperedge_script(hyperedges_json: str) -> str:
+def _js_safe(obj) -> str:
+    """JSON for embedding in a <script>: escape </ so data cannot close the tag."""
+    return json.dumps(obj).replace("</", "<\\/")
+
+
+def _hyperedge_script(hyperedges_json: str, member_ids_js: str = "h.nodes") -> str:
     return f"""<script>
 // Render hyperedges as shaded regions
 const hyperedges = {hyperedges_json};
@@ -283,7 +293,7 @@ function convexHull(pts) {{
 }}
 network.on('afterDrawing', function(ctx) {{
     hyperedges.forEach(h => {{
-        const positions = h.nodes
+        const positions = {member_ids_js}
             .map(nid => network.getPositions([nid])[nid])
             .filter(p => p !== undefined);
         if (positions.length < 2) return;
@@ -591,77 +601,19 @@ def to_html(
 
     Features: node size by degree, click-to-inspect panel, search box,
     community filter, physics clustering by community, confidence-styled edges.
-    Raises ValueError if graph exceeds MAX_NODES_FOR_VIZ.
 
     If member_counts is provided (aggregated community view), node sizes are
     based on community member counts rather than graph degree.
 
-    If node_limit is set and the graph exceeds it, automatically builds an
-    aggregated community-level meta-graph instead of raising ValueError.
+    The node limit (``node_limit``, else GRAPHIFY_VIZ_NODE_LIMIT, else
+    MAX_NODES_FOR_VIZ) caps how many nodes the browser draws at once, not how
+    many the page holds. A graph above it gets the explorable view: every node
+    and edge is embedded, communities start collapsed, and the user expands
+    them (or a node's neighbours) on demand while the least recently used
+    expansions collapse to stay within the limit. A limit of 0 or less
+    disables the viz and raises ValueError.
     """
     limit = node_limit if node_limit is not None else _viz_node_limit()
-    if G.number_of_nodes() > limit:
-        if node_limit is not None:
-            # Build aggregated community meta-graph
-            from collections import Counter as _Counter
-            import networkx as _nx
-            print(f"Graph has {G.number_of_nodes()} nodes (above {limit} limit). Building aggregated community view...")
-            node_to_community = {nid: cid for cid, members in communities.items() for nid in members}
-            meta = _nx.Graph()
-            for cid, members in communities.items():
-                meta.add_node(str(cid), label=(community_labels or {}).get(cid, f"Community {cid}"))
-            edge_counts = _Counter()
-            for u, v in G.edges():
-                cu, cv = node_to_community.get(u), node_to_community.get(v)
-                if cu is not None and cv is not None and cu != cv:
-                    edge_counts[(min(cu, cv), max(cu, cv))] += 1
-            for (cu, cv), w in edge_counts.items():
-                meta.add_edge(str(cu), str(cv), weight=w,
-                              relation=f"{w} cross-community edges", confidence="AGGREGATED")
-            if meta.number_of_nodes() <= 1:
-                print("Single community - aggregated view not useful. Skipping graph.html.")
-                return
-            meta_communities = {cid: [str(cid)] for cid in communities}
-            mc = {cid: len(members) for cid, members in communities.items()}
-            # Remap hyperedges from semantic node IDs to community IDs
-            raw_hyperedges = G.graph.get("hyperedges", [])
-            if raw_hyperedges:
-                remapped = []
-                for he in raw_hyperedges:
-                    he_members = he.get("nodes", [])
-                    comm_ids, seen = [], set()
-                    for nid in he_members:
-                        c = node_to_community.get(nid)
-                        if c is None:
-                            continue
-                        s = str(c)
-                        if s in seen:
-                            continue
-                        seen.add(s)
-                        comm_ids.append(s)
-                    if len(comm_ids) < 2:
-                        continue
-                    remapped.append({
-                        "id": he.get("id", ""),
-                        "label": he.get("label") or he.get("relation", "").replace("_", " "),
-                        "nodes": comm_ids,
-                    })
-                meta.graph["hyperedges"] = remapped
-            to_html(meta, meta_communities, output_path,
-                    community_labels=community_labels, member_counts=mc)
-            print(f"graph.html written (aggregated: {meta.number_of_nodes()} community nodes, {meta.number_of_edges()} cross-community edges)")
-            print("Tip: run with --obsidian for full node-level detail.")
-            return
-        raise ValueError(
-            f"Graph has {G.number_of_nodes()} nodes - too large for HTML viz "
-            f"(limit: {limit}). Use --no-viz, raise GRAPHIFY_VIZ_NODE_LIMIT, "
-            f"or reduce input size."
-        )
-
-    node_community = _node_community_map(communities)
-    degree = dict(G.degree())
-    max_deg = max(degree.values(), default=1) or 1
-    max_mc = (max(member_counts.values(), default=1) or 1) if member_counts else 1
 
     # Work-memory overlay (derived sidecar). When not passed explicitly, load it
     # best-effort from the sibling .graphify_learning.json next to the output
@@ -674,6 +626,30 @@ def to_html(
             learning_overlay = _llo(Path(output_path))
         except Exception:
             learning_overlay = {}
+
+    if G.number_of_nodes() > limit:
+        if limit <= 0:
+            raise ValueError(
+                f"Graph has {G.number_of_nodes()} nodes - HTML viz is disabled "
+                f"(limit: {limit}). Use --no-viz or set GRAPHIFY_VIZ_NODE_LIMIT "
+                f"to a positive number."
+            )
+        print(
+            f"Graph has {G.number_of_nodes()} nodes (above {limit} limit). Writing explorable view: "
+            f"communities start collapsed, double-click to expand."
+        )
+        _to_explorable_html(G, communities, output_path, community_labels, limit, learning_overlay)
+        print(
+            f"graph.html written (explorable: {G.number_of_nodes()} nodes, "
+            f"at most {limit} drawn at once)"
+        )
+        return
+
+    node_community = _node_community_map(communities)
+    degree = dict(G.degree())
+    max_deg = max(degree.values(), default=1) or 1
+    max_mc = (max(member_counts.values(), default=1) or 1) if member_counts else 1
+
     # Status -> ring color. preferred=green, contested=amber. Tentative gets no
     # ring (it's not yet trustworthy enough to highlight in the map).
     _RING = {"preferred": "#22c55e", "contested": "#f59e0b"}
@@ -766,10 +742,6 @@ def to_html(
         lbl = _html.escape(sanitize_label((community_labels or {}).get(cid, f"Community {cid}")))
         n = member_counts.get(cid, len(communities.get(cid, []))) if member_counts else len(communities.get(cid, []))
         legend_data.append({"cid": cid, "color": color, "label": lbl, "count": n})
-
-    # Escape </script> sequences so embedded JSON cannot break out of the script tag
-    def _js_safe(obj) -> str:
-        return json.dumps(obj).replace("</", "<\\/")
 
     nodes_json = _js_safe(vis_nodes)
     edges_json = _js_safe(vis_edges)

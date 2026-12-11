@@ -1,6 +1,7 @@
 # file discovery, type classification, and corpus health checks
 from __future__ import annotations
 import fnmatch
+import heapq
 import json
 import os
 import re
@@ -42,7 +43,10 @@ _MANIFEST_PATH = str(out_path("manifest.json"))
 _MTIME_COARSE_S = 2.0
 _MTIME_SUBSECOND_S = 0.05
 
-CODE_EXTENSIONS = {'.py', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.ejs', '.ets', '.go', '.rs', '.java', '.groovy', '.gradle', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cu', '.cuh', '.metal', '.rb', '.rake', '.swift', '.kt', '.kts', '.cs', '.scala', '.php', '.lua', '.luau', '.toc', '.zig', '.ps1', '.psm1', '.psd1', '.ex', '.exs', '.m', '.mm', '.ml', '.mli', '.jl', '.vue', '.svelte', '.astro', '.dart', '.v', '.sv', '.svh', '.sql', '.r', '.f', '.F', '.f90', '.F90', '.f95', '.F95', '.f03', '.F03', '.f08', '.F08', '.pas', '.pp', '.dpr', '.dpk', '.lpr', '.inc', '.dfm', '.lfm', '.lpk', '.sh', '.bash', '.json', '.tf', '.tfvars', '.hcl', '.dm', '.dme', '.dmi', '.dmm', '.dmf', '.sln', '.slnx', '.csproj', '.fsproj', '.vbproj', '.xaml', '.razor', '.cshtml', '.cls', '.trigger'}
+CODE_EXTENSIONS = {'.py', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.ejs', '.ets', '.go', '.rs', '.java', '.groovy', '.gradle', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cu', '.cuh', '.metal', '.rb', '.rake', '.swift', '.kt', '.kts', '.cs', '.scala', '.php', '.lua', '.luau', '.toc', '.zig', '.ps1', '.psm1', '.psd1', '.ex', '.exs', '.m', '.mm', '.ml', '.mli', '.jl', '.vue', '.svelte', '.astro', '.dart', '.v', '.sv', '.svh', '.sql', '.r', '.f', '.F', '.f90', '.F90', '.f95', '.F95', '.f03', '.F03', '.f08', '.F08', '.pas', '.pp', '.dpr', '.dpk', '.lpr', '.inc', '.dfm', '.lfm', '.lpk', '.sh', '.bash', '.json', '.tf', '.tfvars', '.hcl', '.dm', '.dme', '.dmi', '.dmm', '.dmf', '.sln', '.slnx', '.csproj', '.fsproj', '.vbproj', '.xaml', '.razor', '.cshtml', '.cls', '.trigger', '.uasset', '.umap'}
+# Unreal packages are binary: parsed header-only by extractors/uasset.py and
+# never read as text (count_words / sniffers must skip them).
+UNREAL_ASSET_EXTENSIONS = {'.uasset', '.umap'}
 DOC_EXTENSIONS = {'.md', '.mdx', '.qmd', '.skill', '.txt', '.rst', '.html', '.yaml', '.yml'}
 PAPER_EXTENSIONS = {'.pdf'}
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'}
@@ -501,6 +505,9 @@ def _shebang_file_type(path: Path) -> FileType | None:
     return None
 
 
+_UNREAL_EXTERNAL_PACKAGE_DIRS = frozenset({"__externalactors__", "__externalobjects__"})
+
+
 def classify_file(path: Path) -> FileType | None:
     # Package manifests (apm.yml, pyproject.toml, Cargo.toml, go.mod, pom.xml) are parsed
     # deterministically, so route them to the AST path (CODE) rather than the LLM
@@ -515,6 +522,12 @@ def classify_file(path: Path) -> FileType | None:
     ext = path.suffix.lower()
     if not ext:
         return _shebang_file_type(path)
+    if ext in UNREAL_ASSET_EXTENSIONS:
+        # World Partition one-file-per-actor packages: thousands of GUID-named
+        # files per level that would flood the graph with near-identical nodes.
+        if any(part.lower() in _UNREAL_EXTERNAL_PACKAGE_DIRS for part in path.parts):
+            return None
+        return FileType.CODE
     if ext in CODE_EXTENSIONS:
         return FileType.CODE
     if ext in PAPER_EXTENSIONS:
@@ -793,6 +806,8 @@ def count_words(path: Path) -> int:
             return len(docx_to_markdown(path).split())
         if ext == ".xlsx":
             return len(xlsx_to_markdown(path).split())
+        if ext in UNREAL_ASSET_EXTENSIONS:
+            return 0  # binary package; reading a multi-GB .umap as text is pointless
         # Only regular files may be opened. A repository can contain named
         # pipes, sockets and device nodes, and `clone <github-url>` exists to
         # point the scan at trees the operator did not write. open() on a FIFO
@@ -1246,32 +1261,208 @@ def _load_graphifyignore(root: Path, *, gitignore: bool = True) -> list[tuple[Pa
     return patterns
 
 
+@lru_cache(maxsize=4096)
+def _anchored_pattern_parts(pattern: str) -> tuple:
+    """Per-component matchers for an anchored pattern: ``None`` for ``**``,
+    else a compiled case-sensitive fnmatch regex (fnmatchcase semantics)."""
+    return tuple(
+        None if part == "**" else re.compile(fnmatch.translate(part))
+        for part in pattern.split("/")
+    )
+
+
 def _match_anchored_ignore_pattern(path: str, pattern: str) -> bool:
     """Match an anchored gitignore pattern without letting ``*`` cross ``/``."""
-    path_parts = tuple(path.split("/"))
-    pattern_parts = tuple(pattern.split("/"))
+    return _match_anchored_parts(tuple(path.split("/")), _anchored_pattern_parts(pattern))
 
-    @lru_cache(maxsize=None)
-    def _matches(path_idx: int, pattern_idx: int) -> bool:
-        if pattern_idx == len(pattern_parts):
-            return path_idx == len(path_parts)
 
-        part = pattern_parts[pattern_idx]
-        if part == "**":
-            if pattern_idx == len(pattern_parts) - 1:
-                return path_idx < len(path_parts)
-            return _matches(path_idx, pattern_idx + 1) or (
-                path_idx < len(path_parts)
-                and _matches(path_idx + 1, pattern_idx)
-            )
+def _match_anchored_parts(path_parts: tuple, pattern_parts: tuple) -> bool:
+    """``**`` matches zero or more whole components (one or more when it is the
+    last pattern component); every other component matches exactly one path
+    component. Iterative DP over (path_idx, pattern_idx) — no per-call closure."""
+    n_path, n_pat = len(path_parts), len(pattern_parts)
+    # reachable[i] for the current pattern index: path_idx i is consistent.
+    reachable = [False] * (n_path + 1)
+    reachable[0] = True
+    for j, part in enumerate(pattern_parts):
+        nxt = [False] * (n_path + 1)
+        if part is None:
+            if j == n_pat - 1:
+                # Trailing `**`: matches iff some reachable index still has a
+                # component left to consume.
+                return any(reachable[i] for i in range(n_path))
+            seen = False
+            for i in range(n_path + 1):
+                seen = seen or reachable[i]
+                nxt[i] = seen
+        else:
+            match = part.match
+            for i in range(n_path):
+                if reachable[i] and match(path_parts[i]):
+                    nxt[i + 1] = True
+        reachable = nxt
+        if not any(reachable):
+            return False
+    return reachable[n_path]
 
-        return (
-            path_idx < len(path_parts)
-            and fnmatch.fnmatchcase(path_parts[path_idx], part)
-            and _matches(path_idx + 1, pattern_idx + 1)
-        )
 
-    return _matches(0, 0)
+# ── Compiled ignore-pattern sets ────────────────────────────────────────────
+#
+# A large .gitignore (Unreal projects ship ~500 lines) evaluated naively costs
+# patterns x targets x (2 * depth) fnmatch calls plus two pathlib relative_to
+# calls per pattern; on a 17k-file UE project that was ~13 minutes of detect().
+# Patterns are compiled once per list. Since gitignore is last-match-wins, only
+# the HIGHEST-index matching pattern matters: the non-anchored patterns of one
+# anchor are folded into a single reversed alternation, so one C-level regex
+# match per candidate string yields the winning pattern index directly.
+
+_IS_WINDOWS_PATHS = os.name == "nt"
+
+
+def _normcase_str(s: str) -> str:
+    """pathlib's case folding for path comparison (lower on Windows)."""
+    return s.lower() if _IS_WINDOWS_PATHS else s
+
+
+class _AnchorGroup:
+    __slots__ = ("anchor", "anchor_s", "anchor_n", "use_root_rel",
+                 "plain_any", "plain_dir", "literal_any", "literal_dir",
+                 "anchored_by_first", "anchored_general")
+
+    def __init__(self, anchor: Path, root: Path) -> None:
+        self.anchor = anchor
+        self.anchor_s = str(anchor)
+        self.anchor_n = _normcase_str(self.anchor_s)
+        # Non-anchored patterns match the root-relative path when the scan
+        # root sits below the ignore file's directory.
+        self.use_root_rel = len(root.parts) > len(anchor.parts)
+        self.plain_any = None   # (regex, group-name -> pattern index)
+        self.plain_dir = None   # same, directory-only patterns
+        # Anchored patterns with no glob characters match only the identical
+        # anchor-relative path: exact lookup, path -> highest pattern index.
+        self.literal_any: dict[str, int] = {}
+        self.literal_dir: dict[str, int] = {}
+        # Remaining anchored patterns as (index, compiled parts, directory_only),
+        # descending index, bucketed by a literal first component when they
+        # have one (`Binaries/*`), else general (`*/x`, `**/y`).
+        self.anchored_by_first: dict[str, list[tuple[int, tuple, bool]]] = {}
+        self.anchored_general: list[tuple[int, tuple, bool]] = []
+
+
+class _CompiledIgnore:
+    __slots__ = ("root_s", "root_n", "negated", "groups")
+
+    def __init__(self, patterns: list[tuple[Path, str]], root: Path) -> None:
+        self.root_s = str(root)
+        self.root_n = _normcase_str(self.root_s)
+        self.negated: list[bool] = []
+        by_anchor: dict[Path, tuple[_AnchorGroup, list, list]] = {}
+        order: list[Path] = []
+        for idx, (anchor, pattern) in enumerate(patterns):
+            negated = pattern.startswith("!")
+            self.negated.append(negated)
+            raw = pattern[1:] if negated else pattern
+            directory_only = raw.endswith("/")
+            path_relative = "/" in raw.rstrip("/")
+            p = raw.strip("/")
+            if not p:
+                continue
+            if anchor not in by_anchor:
+                by_anchor[anchor] = (_AnchorGroup(anchor, root), [], [])
+                order.append(anchor)
+            group, plain_any, plain_dir = by_anchor[anchor]
+            if path_relative:
+                if not _has_glob(p):
+                    table = group.literal_dir if directory_only else group.literal_any
+                    table[p] = idx  # ascending idx: the last write is the max
+                    continue
+                entry = (idx, _anchored_pattern_parts(p), directory_only)
+                first = p.split("/", 1)[0]
+                if _has_glob(first):
+                    group.anchored_general.append(entry)
+                else:
+                    group.anchored_by_first.setdefault(first, []).append(entry)
+            else:
+                (plain_dir if directory_only else plain_any).append((idx, p))
+        self.groups: list[_AnchorGroup] = []
+        for anchor in order:
+            group, plain_any, plain_dir = by_anchor[anchor]
+            group.plain_any = _fold_patterns(plain_any)
+            group.plain_dir = _fold_patterns(plain_dir)
+            group.anchored_general.sort(key=lambda t: -t[0])
+            for bucket in group.anchored_by_first.values():
+                bucket.sort(key=lambda t: -t[0])
+            self.groups.append(group)
+
+
+def _has_glob(s: str) -> bool:
+    """fnmatch metacharacters (fnmatch has no escape character)."""
+    return "*" in s or "?" in s or "[" in s
+
+
+def _fold_patterns(items: list[tuple[int, str]]):
+    """One regex whose first-matching alternative is the highest-index
+    pattern. Alternation is tried left to right and the first alternative that
+    completes a full match wins, so listing patterns in descending index order
+    makes ``m.lastgroup`` name the last (winning) gitignore pattern. fnmatch
+    semantics (``fnmatch.fnmatch``: os.path.normcase on both sides) are kept by
+    normcasing the pattern here and the candidate at match time."""
+    if not items:
+        return None
+    names: dict[str, int] = {}
+    alts = []
+    for idx, p in sorted(items, key=lambda t: -t[0]):
+        name = f"p{idx}"
+        names[name] = idx
+        alts.append(f"(?P<{name}>{fnmatch.translate(os.path.normcase(p))})")
+    return re.compile("|".join(alts)), names
+
+
+_COMPILED_IGNORE_CACHE: dict[tuple, _CompiledIgnore] = {}
+
+
+def _compiled_ignore(patterns: list[tuple[Path, str]], root: Path) -> _CompiledIgnore:
+    key = (root, tuple(patterns))
+    compiled = _COMPILED_IGNORE_CACHE.get(key)
+    if compiled is None:
+        if len(_COMPILED_IGNORE_CACHE) >= 32:
+            _COMPILED_IGNORE_CACHE.clear()
+        compiled = _CompiledIgnore(patterns, root)
+        _COMPILED_IGNORE_CACHE[key] = compiled
+    return compiled
+
+
+def _fast_relative(target: Path, target_s: str, target_n: str,
+                   base: Path, base_s: str, base_n: str) -> str | None:
+    """``str(target.relative_to(base))`` by string prefix, or None when target
+    is not under base. Matches pathlib's (case-folded on Windows) comparison;
+    falls back to pathlib for anything but plain absolute paths."""
+    if not (target.is_absolute() and base.is_absolute()):
+        try:
+            return str(target.relative_to(base))
+        except ValueError:
+            return None
+    if target_n == base_n:
+        return "."
+    prefix = base_n if base_n.endswith(os.sep) else base_n + os.sep
+    if not target_n.startswith(prefix):
+        return None
+    return target_s[len(prefix):]
+
+
+def _best_plain_match(folded, candidates: list[str]) -> int:
+    """Highest pattern index (or -1) matching any candidate string."""
+    if folded is None:
+        return -1
+    regex, names = folded
+    best = -1
+    for cand in candidates:
+        m = regex.match(cand)
+        if m is not None:
+            idx = names[m.lastgroup]
+            if idx > best:
+                best = idx
+    return best
 
 
 def _is_ignored(
@@ -1296,60 +1487,96 @@ def _is_ignored(
     """
     if not patterns:
         return False
+    compiled = _compiled_ignore(patterns, root)
 
     def _eval(target: Path) -> bool:
         """Apply last-match-wins to a single target path."""
         if _cache is not None and target in _cache:
             return _cache[target]
-        def _matches(rel: str, p: str, path_relative: bool) -> bool:
-            if path_relative:
-                return _match_anchored_ignore_pattern(rel, p)
-            parts = rel.split("/")
-            if fnmatch.fnmatch(rel, p):
-                return True
-            if fnmatch.fnmatch(_nfc(target.name), p):
-                return True
-            for i, part in enumerate(parts):
-                if fnmatch.fnmatch(part, p):
-                    return True
-                if fnmatch.fnmatch("/".join(parts[:i + 1]), p):
-                    return True
-            return False
+        target_s = str(target)
+        target_n = _normcase_str(target_s)
+        name_nfc = None
+        root_rel: str | None = None
+        root_rel_done = False
+        is_dir: bool | None = None
+        best = -1
 
-        result = False
-        for anchor, pattern in patterns:
-            negated = pattern.startswith("!")
-            raw = pattern[1:] if negated else pattern
-            directory_only = raw.endswith("/")
-            path_relative = "/" in raw.rstrip("/")
-            p = raw.strip("/")
-            if not p:
+        for group in compiled.groups:
+            # gitignore semantics: patterns from A/.gitignore apply ONLY to
+            # paths under A. Matching non-anchored patterns against root-relative
+            # paths let e.g. .hypothesis/.gitignore's bare "*" ignore the ENTIRE
+            # repo (detect() returned 0 files). The anchor dir itself is exempt —
+            # an ignore file governs its directory's contents, not the directory.
+            rel_anchor = _fast_relative(target, target_s, target_n,
+                                        group.anchor, group.anchor_s, group.anchor_n)
+            if rel_anchor is None:
+                continue
+            rel_anchor = _nfc(rel_anchor.replace(os.sep, "/"))
+            if rel_anchor == ".":
                 continue
 
-            # gitignore semantics: patterns from A/.gitignore apply ONLY to paths
-            # under A. Matching non-anchored patterns against root-relative paths
-            # let e.g. .hypothesis/.gitignore's bare "*" ignore the ENTIRE repo
-            # (detect() returned 0 files). The anchor dir itself is exempt — an
-            # ignore file governs its directory's contents, not the directory.
-            matched = False
-            try:
-                rel_anchor = _nfc(str(target.relative_to(anchor)).replace(os.sep, "/"))
-            except ValueError:
-                continue  # target outside this pattern's anchor: cannot match
-            if rel_anchor != ".":
-                rel = rel_anchor
-                if not path_relative:
-                    try:
-                        if len(root.parts) > len(anchor.parts):
-                            rel = _nfc(str(target.relative_to(root)).replace(os.sep, "/"))
-                    except ValueError:
-                        pass
-                matched = _matches(rel, p, path_relative=path_relative)
-                if matched and directory_only and not target.is_dir():
-                    matched = False
+            # Anchored patterns match the anchor-relative path; only indices
+            # above the current winner can change the outcome.
+            hit = group.literal_any.get(rel_anchor, -1)
+            if hit > best:
+                best = hit
+            hit = group.literal_dir.get(rel_anchor, -1)
+            if hit > best:
+                if is_dir is None:
+                    is_dir = target.is_dir()
+                if is_dir:
+                    best = hit
+            path_parts = tuple(rel_anchor.split("/"))
+            bucket = group.anchored_by_first.get(path_parts[0])
+            general = group.anchored_general
+            if bucket or general:
+                ordered = (heapq.merge(bucket, general, key=lambda t: -t[0])
+                           if bucket and general else (bucket or general))
+                for idx, parts, directory_only in ordered:
+                    if idx <= best:
+                        break
+                    if _match_anchored_parts(path_parts, parts):
+                        if directory_only:
+                            if is_dir is None:
+                                is_dir = target.is_dir()
+                            if not is_dir:
+                                continue
+                        best = idx
+                        break
 
-            if matched:
-                result = not negated  # last match wins; ! flips to un-ignore
+            if group.plain_any is None and group.plain_dir is None:
+                continue
+            rel = rel_anchor
+            if group.use_root_rel:
+                if not root_rel_done:
+                    root_rel_done = True
+                    r = _fast_relative(target, target_s, target_n,
+                                       root, compiled.root_s, compiled.root_n)
+                    root_rel = None if r is None else _nfc(r.replace(os.sep, "/"))
+                if root_rel is not None:
+                    rel = root_rel
+            if name_nfc is None:
+                name_nfc = _nfc(target.name)
+            # The candidates fnmatch was tried against: the whole relative path,
+            # the file name, every component and every leading prefix.
+            parts = rel.split("/")
+            candidates = {rel, name_nfc}
+            for i, part in enumerate(parts):
+                candidates.add(part)
+                candidates.add("/".join(parts[:i + 1]))
+            cands = [os.path.normcase(c) for c in candidates]
+
+            hit = _best_plain_match(group.plain_any, cands)
+            if hit > best:
+                best = hit
+            hit_dir = _best_plain_match(group.plain_dir, cands)
+            if hit_dir > best:
+                if is_dir is None:
+                    is_dir = target.is_dir()
+                if is_dir:
+                    best = hit_dir
+
+        result = best >= 0 and not compiled.negated[best]
         if _cache is not None:
             _cache[target] = result
         return result
